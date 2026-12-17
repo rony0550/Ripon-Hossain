@@ -1,0 +1,80 @@
+{
+  "entities": {
+    "AgentConfig": {
+      "title": "AgentConfig",
+      "description": "Active brand, persona, and automation rules for the WhatsApp AI agent.",
+      "type": "object",
+      "properties": {
+        "brandName": { "type": "string", "maxLength": 100 },
+        "agentName": { "type": "string", "maxLength": 100 },
+        "businessName": { "type": "string", "maxLength": 150 }
+      }
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer order captured from WhatsApp AI agent, simulator test, or manual entry.",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string", "maxLength": 32 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "phoneNumber": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 300 },
+        "productName": { "type": "string", "maxLength": 160 },
+        "variant": { "type": "string", "maxLength": 100 },
+        "quantity": { "type": "number" },
+        "price": { "type": "string", "maxLength": 60 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "confirmed", "shipped", "delivered", "cancelled"]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["whatsapp", "simulator", "manual"]
+        },
+        "storeName": { "type": "string", "maxLength": 150 },
+        "threadId": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": [
+        "orderNumber",
+        "customerName",
+        "phoneNumber",
+        "address",
+        "productName",
+        "quantity",
+        "status",
+        "source",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/agentConfigs/{id}": {
+      "schema": { "$ref": "#/entities/AgentConfig" },
+      "description": "Active agent configuration and automation settings."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Captured customer orders from WhatsApp, Simulator, or manual entry."
+    },
+    "/knowledge/{id}": {
+      "schema": "KnowledgeItem",
+      "description": "FAQ and PDF knowledge base entries."
+    },
+    "/catalogSources/{id}": {
+      "schema": "CatalogSourceConfig",
+      "description": "Google Sheets / CSV catalog sync source configuration."
+    },
+    "/catalogProducts/{id}": {
+      "schema": "CatalogProduct",
+      "description": "Product catalog items synced from Excel/CSV or sheets."
+    },
+    "/conversations/{id}": {
+      "schema": "ConversationThread",
+      "description": "Live WhatsApp conversation threads and message history."
+    }
+  }
+}

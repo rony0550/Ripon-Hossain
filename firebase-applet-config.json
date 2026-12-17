@@ -1,0 +1,11 @@
+{
+  "projectId": "fluted-heaven-64cnq",
+  "appId": "1:972503356971:web:waflow",
+  "apiKey": "AIzaSyDummyKeyForBuild",
+  "authDomain": "fluted-heaven-64cnq.firebaseapp.com",
+  "databaseURL": "https://fluted-heaven-64cnq-default-rtdb.firebaseio.com",
+  "storageBucket": "fluted-heaven-64cnq.appspot.com",
+  "messagingSenderId": "972503356971",
+  "measurementId": "G-WAFlow",
+  "firestoreDatabaseId": "ai-studio-waflow-ee96a517-ebe3-4562-b114-658eacda1a2e"
+}

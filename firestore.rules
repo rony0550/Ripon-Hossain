@@ -1,0 +1,117 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+        'orderNumber',
+        'customerName',
+        'phoneNumber',
+        'address',
+        'productName',
+        'quantity',
+        'status',
+        'source',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id',
+        'orderNumber',
+        'customerName',
+        'phoneNumber',
+        'address',
+        'productName',
+        'variant',
+        'quantity',
+        'price',
+        'notes',
+        'status',
+        'source',
+        'storeName',
+        'threadId',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.orderNumber is string && data.orderNumber.size() > 0 && data.orderNumber.size() <= 32
+      && data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 120
+      && data.phoneNumber is string && data.phoneNumber.size() > 0 && data.phoneNumber.size() <= 40
+      && data.address is string && data.address.size() > 0 && data.address.size() <= 300
+      && data.productName is string && data.productName.size() > 0 && data.productName.size() <= 160
+      && (!('variant' in data) || (data.variant is string && data.variant.size() <= 100))
+      && (!('price' in data) || (data.price is string && data.price.size() <= 60))
+      && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
+      && (!('storeName' in data) || (data.storeName is string && data.storeName.size() <= 150))
+      && (!('threadId' in data) || (data.threadId is string && data.threadId.size() <= 120))
+      && (!('id' in data) || (data.id is string && data.id.size() <= 128))
+      && (data.quantity is int || data.quantity is float) && data.quantity >= 1 && data.quantity <= 999
+      && data.status in ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled']
+      && data.source in ['whatsapp', 'simulator', 'manual']
+      && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
+      && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
+    }
+
+    match /secrets/{document=**} {
+      allow read, write: if isSignedIn();
+    }
+
+    match /agentConfigs/{document=**} {
+      allow read, write: if isSignedIn();
+    }
+
+    match /knowledge/{document=**} {
+      allow read, write: if isSignedIn();
+    }
+
+    match /catalogSources/{document=**} {
+      allow read, write: if isSignedIn();
+    }
+
+    match /catalogProducts/{document=**} {
+      allow read, write: if isSignedIn();
+    }
+
+    match /conversations/{document=**} {
+      allow read, write: if isSignedIn();
+    }
+
+    match /orders/{orderId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(orderId) && isValidOrder(incoming());
+      allow update: if isSignedIn()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().source == existing().source
+        && incoming().orderNumber == existing().orderNumber
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'updatedAt',
+          'notes',
+          'address',
+          'phoneNumber',
+          'customerName'
+        ]);
+      allow delete: if isSignedIn() && isValidId(orderId);
+    }
+  }
+}
