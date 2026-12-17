@@ -6,12 +6,15 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
   query,
   setDoc,
   updateDoc,
+  where,
+  writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '@/lib/firebase';
 import { WORKSPACE_ID } from '@/lib/auth-access';
@@ -32,6 +35,8 @@ import type {
   CapturedOrderDraft,
   CatalogProduct,
   CatalogSourceConfig,
+  CatalogSourceEntry,
+  ChatMessage,
   ConversationThread,
   DashboardTab,
   OrderRecord,
@@ -40,7 +45,7 @@ import type {
   StoreProfile,
   StoreType,
 } from '@/lib/types';
-import { DEFAULT_AGENT_CONFIG, DEFAULT_CONVERSATIONS } from '@/lib/default-config';
+import { DEFAULT_AGENT_CONFIG } from '@/lib/default-config';
 import {
   downloadConfigBundle,
   loadActiveStoreId,
@@ -73,24 +78,22 @@ const INITIAL_STORE: StoreProfile = {
   ...DEFAULT_AGENT_CONFIG,
 };
 
-const INITIAL_CATALOG_PRODUCTS: CatalogProduct[] = [
-  {
-    id: 'p1',
-    name: 'Pro Wireless Earbuds',
-    price: '$45',
-    description: 'Active noise cancellation with 30hr battery',
-    category: 'Products',
-    stock: 'In Stock',
-  },
-  {
-    id: 'p2',
-    name: 'Smart Fitness Watch',
-    price: '$89',
-    description: 'Heart rate monitor, waterproof GPS fitness band',
-    category: 'Products',
-    stock: 'In Stock',
-  },
-];
+function sanitizeFirestoreDocId(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+  return cleaned || `rec_${Date.now()}`;
+}
+
+function stripUndefinedFields<T extends Record<string, unknown>>(
+  obj: T
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
 
 export default function WaFlowApp() {
   const { user, signOut } = useAuth();
@@ -108,24 +111,25 @@ export default function WaFlowApp() {
   const activeStore = stores.find((s) => s.id === activeStoreId) || stores[0];
   const agentConfig: AgentConfig = activeStore;
 
-  // Conversations state
-  const [conversations, setConversations] = useState<ConversationThread[]>(
-    DEFAULT_CONVERSATIONS
-  );
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>('thread-1');
+  // Conversations state (real Meta WhatsApp & Firestore threads only — no fake data)
+  const [conversations, setConversations] = useState<ConversationThread[]>([]);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const firestoreThreadIdsRef = useRef<Set<string>>(new Set());
+  const selectedThreadIdRef = useRef<string | null>(null);
+  selectedThreadIdRef.current = selectedThreadId;
 
   // Captured orders state
   const [orders, setOrders] = useState<OrderRecord[]>([]);
 
-  // Catalog products & source
-  const [catalogProducts, setCatalogProducts] = useState<CatalogProduct[]>(
-    INITIAL_CATALOG_PRODUCTS
-  );
+  // Universal spreadsheet sources & records
+  const [catalogProducts, setCatalogProducts] = useState<CatalogProduct[]>([]);
   const [catalogSource, setCatalogSource] = useState<CatalogSourceConfig>({
     sheetUrl: '',
     autoSync: false,
+    sources: [],
   });
+  const catalogSourceRef = useRef<CatalogSourceConfig>(catalogSource);
+  const catalogProductsRef = useRef<CatalogProduct[]>(catalogProducts);
 
   // Live server readiness
   const [readiness, setReadiness] = useState<ServerReadiness>({
@@ -237,6 +241,8 @@ export default function WaFlowApp() {
   }, [catalogProducts, hydrated]);
 
   useEffect(() => {
+    catalogSourceRef.current = catalogSource;
+    catalogProductsRef.current = catalogProducts;
     if (!hydrated) return;
     try {
       window.localStorage.setItem(
@@ -246,7 +252,7 @@ export default function WaFlowApp() {
     } catch {
       // Ignore storage quota errors
     }
-  }, [catalogSource, hydrated]);
+  }, [catalogSource, catalogProducts, hydrated]);
 
   // Fetch live readiness status and hydrate encrypted Router Mesh vault if needed
   useEffect(() => {
@@ -262,45 +268,114 @@ export default function WaFlowApp() {
         // Keep defaults
       });
 
-    async function hydrateRouterMesh() {
+    async function hydrateVaultsAndStatus() {
       try {
-        const res = await fetch('/api/ai-router', { cache: 'no-store' });
-        const status = res.ok
-          ? ((await res.json()) as { hasApiKey?: boolean })
-          : null;
-        if (!active || status?.hasApiKey) return;
+        const idToken = user ? await user.getIdToken() : null;
+        if (user && idToken) {
+          // 1. Hydrate Router Mesh / Gemini encrypted vault
+          const routerRes = await fetch('/api/ai-router', { cache: 'no-store' });
+          const routerStatus = routerRes.ok
+            ? ((await routerRes.json()) as {
+                hasApiKey?: boolean;
+                hasGeminiApiKey?: boolean;
+              })
+            : null;
+          if (active && !routerStatus?.hasApiKey && !routerStatus?.hasGeminiApiKey) {
+            const snap = await getDoc(doc(db, 'secrets', 'aiRouter'));
+            if (snap.exists() && active) {
+              const data = snap.data() as Record<string, unknown>;
+              if (data.encryptedApiKey || data.encryptedGeminiApiKey) {
+                await fetch('/api/ai-router', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    action: 'sync',
+                    activeProvider: data.activeProvider,
+                    enabled: data.enabled,
+                    endpointUrl: data.endpointUrl,
+                    model: data.model,
+                    encryptedApiKey: data.encryptedApiKey,
+                    apiKeyMasked: data.apiKeyMasked,
+                    geminiModel: data.geminiModel,
+                    encryptedGeminiApiKey: data.encryptedGeminiApiKey,
+                    geminiApiKeyMasked: data.geminiApiKeyMasked,
+                    updatedAt: data.updatedAt,
+                  }),
+                });
+              }
+            }
+          }
 
-        const snap = await getDoc(doc(db, 'secrets', 'aiRouter'));
-        if (!snap.exists()) return;
-        const data = snap.data() as Record<string, unknown>;
-        if (!data.encryptedApiKey || !active) return;
+          // 2. Hydrate Meta WhatsApp Business API encrypted vault
+          const waVaultRes = await fetch('/api/whatsapp/vault', {
+            headers: { Authorization: `Bearer ${idToken}` },
+            cache: 'no-store',
+          });
+          const waVaultStatus = waVaultRes.ok
+            ? ((await waVaultRes.json()) as { configured?: boolean })
+            : null;
+          if (active && !waVaultStatus?.configured) {
+            const waSnap = await getDoc(doc(db, 'secrets', 'whatsapp'));
+            if (waSnap.exists() && active) {
+              const waData = waSnap.data() as Record<string, unknown>;
+              if (waData.encryptedAccessToken || waData.encryptedVerifyToken) {
+                await fetch('/api/whatsapp/vault', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`,
+                  },
+                  body: JSON.stringify({
+                    action: 'sync',
+                    encryptedAccessToken: waData.encryptedAccessToken,
+                    encryptedVerifyToken: waData.encryptedVerifyToken,
+                    phoneNumberId: waData.phoneNumberId,
+                    apiVersion: waData.apiVersion,
+                    updatedAt: waData.updatedAt,
+                  }),
+                });
+              }
+            }
+          }
 
-        await fetch('/api/ai-router', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'sync',
-            enabled: data.enabled,
-            endpointUrl: data.endpointUrl,
-            model: data.model,
-            encryptedApiKey: data.encryptedApiKey,
-            apiKeyMasked: data.apiKeyMasked,
-            updatedAt: data.updatedAt,
-          }),
-        });
+          // 3. Sync active agentConfig to server webhook cache
+          await fetch('/api/whatsapp/vault', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              action: 'sync-agent',
+              agentConfig: activeStore,
+            }),
+          }).catch(() => undefined);
+        }
       } catch {
         // Ignore if not configured yet
+      }
+
+      try {
+        const statusRes = await fetch('/api/whatsapp/status', { cache: 'no-store' });
+        if (statusRes.ok && active) {
+          const data = (await statusRes.json()) as ServerReadiness;
+          if (typeof data.geminiConfigured === 'boolean') {
+            setReadiness(data);
+          }
+        }
+      } catch {
+        // Keep defaults
       }
     }
 
     if (user) {
-      void hydrateRouterMesh();
+      void hydrateVaultsAndStatus();
     }
 
     return () => {
       active = false;
     };
-  }, [user]);
+  }, [user, activeStore]);
 
   // Live Firestore subscriptions for Orders and WhatsApp Conversations
   const userUid = user?.uid ?? null;
@@ -343,42 +418,381 @@ export default function WaFlowApp() {
       }
     );
 
-    const threadsQuery = query(collection(db, 'conversations'), limit(50));
+    const sortByLatest = (list: ConversationThread[]) =>
+      [...list].sort((a, b) => {
+        const aMs = a.lastMessageIso
+          ? Date.parse(a.lastMessageIso)
+          : Date.parse(a.messages[a.messages.length - 1]?.sentAt || '') || 0;
+        const bMs = b.lastMessageIso
+          ? Date.parse(b.lastMessageIso)
+          : Date.parse(b.messages[b.messages.length - 1]?.sentAt || '') || 0;
+        return bMs - aMs;
+      });
+
+    const threadsQuery = query(collection(db, 'conversations'), limit(100));
     const unsubThreads = onSnapshot(
       threadsQuery,
       (snapshot) => {
-        if (snapshot.empty) return;
         const liveIds = new Set<string>();
         const liveThreads: ConversationThread[] = snapshot.docs.map((d) => {
           liveIds.add(d.id);
           const raw = d.data() as Partial<ConversationThread>;
           return {
             id: d.id,
-            customerName: raw.customerName || raw.phoneNumber || 'WhatsApp Customer',
+            customerName:
+              raw.customerName || raw.phoneNumber || `+${d.id}`,
             phoneNumber: raw.phoneNumber || `+${d.id}`,
+            waId: raw.waId || d.id,
+            source: raw.source || 'meta_whatsapp',
+            businessPhoneDisplay: raw.businessPhoneDisplay,
+            phoneNumberId: raw.phoneNumberId,
             aiEnabled: raw.aiEnabled !== false,
             unreadCount: typeof raw.unreadCount === 'number' ? raw.unreadCount : 0,
             status: raw.status === 'resolved' ? 'resolved' : 'open',
-            lastMessageAt: raw.lastMessageAt || 'Just now',
+            lastMessageAt: raw.lastMessageAt || '',
+            lastMessageIso: raw.lastMessageIso,
+            lastCustomerMessageIso: raw.lastCustomerMessageIso,
             messages: Array.isArray(raw.messages) ? raw.messages : [],
           };
         });
         firestoreThreadIdsRef.current = liveIds;
-        setConversations((prev) => {
-          const nonLive = prev.filter((t) => !liveIds.has(t.id));
-          return [...liveThreads, ...nonLive];
-        });
+        const sorted = sortByLatest(liveThreads);
+        setConversations(sorted);
+        if (
+          sorted.length > 0 &&
+          (!selectedThreadIdRef.current ||
+            !sorted.some((t) => t.id === selectedThreadIdRef.current))
+        ) {
+          setSelectedThreadId(sorted[0].id);
+        }
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, 'conversations');
       }
     );
 
+    let active = true;
+    async function syncServerInboxToFirestore() {
+      try {
+        const idToken = await user?.getIdToken();
+        if (!idToken || !active) return;
+        const res = await fetch('/api/whatsapp/inbox', {
+          headers: { Authorization: `Bearer ${idToken}` },
+          cache: 'no-store',
+        });
+        if (!res.ok || !active) return;
+        const payload = (await res.json()) as {
+          threads?: ConversationThread[];
+        };
+        const serverThreads = Array.isArray(payload.threads)
+          ? payload.threads
+          : [];
+        if (serverThreads.length === 0) return;
+
+        const existingThreadsMap = new Map<string, ConversationThread>();
+        const existingSnap = await getDocs(
+          query(collection(db, 'conversations'), limit(100))
+        ).catch(() => null);
+        if (existingSnap) {
+          existingSnap.docs.forEach((d) => {
+            const raw = d.data() as Partial<ConversationThread>;
+            existingThreadsMap.set(d.id, {
+              id: d.id,
+              customerName: raw.customerName || raw.phoneNumber || `+${d.id}`,
+              phoneNumber: raw.phoneNumber || `+${d.id}`,
+              waId: raw.waId || d.id,
+              source: raw.source || 'meta_whatsapp',
+              businessPhoneDisplay: raw.businessPhoneDisplay,
+              phoneNumberId: raw.phoneNumberId,
+              aiEnabled: raw.aiEnabled !== false,
+              unreadCount:
+                typeof raw.unreadCount === 'number' ? raw.unreadCount : 0,
+              status: raw.status === 'resolved' ? 'resolved' : 'open',
+              lastMessageAt: raw.lastMessageAt || '',
+              lastMessageIso: raw.lastMessageIso,
+              lastCustomerMessageIso: raw.lastCustomerMessageIso,
+              messages: Array.isArray(raw.messages) ? raw.messages : [],
+            });
+          });
+        }
+
+        const mergedServerThreads: ConversationThread[] = [];
+        for (const thread of serverThreads) {
+          const safeId = sanitizeFirestoreDocId(thread.id);
+          const existingDoc = existingThreadsMap.get(safeId);
+          const msgByKey = new Map<string, ConversationThread['messages'][number]>();
+          for (const m of existingDoc?.messages || []) {
+            msgByKey.set(m.metaMessageId || m.id, m);
+          }
+          for (const m of thread.messages) {
+            const key = m.metaMessageId || m.id;
+            const prevMsg = msgByKey.get(key);
+            msgByKey.set(key, prevMsg ? { ...prevMsg, ...m } : m);
+          }
+          const mergedMessages = Array.from(msgByKey.values())
+            .sort((a, b) => {
+              const aMs = a.sentAt ? Date.parse(a.sentAt) : 0;
+              const bMs = b.sentAt ? Date.parse(b.sentAt) : 0;
+              return aMs - bMs;
+            })
+            .slice(-100);
+
+          const mergedThread: ConversationThread = {
+            ...thread,
+            id: safeId,
+            messages: mergedMessages,
+          };
+          mergedServerThreads.push(mergedThread);
+
+          const prevIso = existingDoc?.lastMessageIso || '';
+          const nextIso = thread.lastMessageIso || '';
+          const needsWrite =
+            !existingDoc ||
+            mergedMessages.length > existingDoc.messages.length ||
+            nextIso > prevIso ||
+            existingDoc.customerName !== thread.customerName;
+
+          if (needsWrite) {
+            await setDoc(
+              doc(db, 'conversations', safeId),
+              stripUndefinedFields({
+                customerName: thread.customerName,
+                phoneNumber: thread.phoneNumber,
+                waId: thread.waId || safeId,
+                source: thread.source || 'meta_whatsapp',
+                businessPhoneDisplay: thread.businessPhoneDisplay,
+                phoneNumberId: thread.phoneNumberId,
+                aiEnabled: thread.aiEnabled,
+                unreadCount: thread.unreadCount,
+                status: thread.status,
+                lastMessageAt: thread.lastMessageAt,
+                lastMessageIso: thread.lastMessageIso,
+                lastCustomerMessageIso: thread.lastCustomerMessageIso,
+                messages: mergedMessages,
+              }),
+              { merge: true }
+            ).catch(() => undefined);
+          }
+        }
+
+        setConversations((prev) => {
+          const byId = new Map<string, ConversationThread>();
+          for (const t of prev) byId.set(t.id, t);
+          for (const t of mergedServerThreads) {
+            const existing = byId.get(t.id);
+            if (!existing || t.messages.length >= existing.messages.length) {
+              byId.set(t.id, t);
+            }
+          }
+          const merged = sortByLatest(Array.from(byId.values()));
+          if (merged.length > 0 && !selectedThreadIdRef.current) {
+            setSelectedThreadId(merged[0].id);
+          }
+          return merged;
+        });
+      } catch {
+        // Ignore transient sync error
+      }
+    }
+
+    void syncServerInboxToFirestore();
+    const handleFocus = () => {
+      void syncServerInboxToFirestore();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncServerInboxToFirestore();
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+
     return () => {
+      active = false;
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
       unsubOrders();
       unsubThreads();
     };
-  }, [userUid]);
+  }, [userUid, user]);
+
+  // Hydrate catalog sources & records from Firestore (or push local cache to server memory)
+  useEffect(() => {
+    if (!hydrated) return;
+    let active = true;
+
+    async function warmServerCatalog(
+      sources: CatalogSourceEntry[],
+      records: CatalogProduct[],
+      sheetUrl: string,
+      autoSync: boolean
+    ) {
+      for (const entry of sources) {
+        if (entry.kind === 'file') {
+          const matching = records.filter(
+            (r) => !r.sourceId || r.sourceId === entry.id
+          );
+          if (matching.length > 0) {
+            await fetch('/api/catalog/sync', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'save-file',
+                source: entry,
+                records: matching,
+              }),
+            }).catch(() => undefined);
+          }
+        }
+      }
+      if (sheetUrl.trim()) {
+        await fetch('/api/catalog/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'toggle-auto-sync',
+            sheetUrl: sheetUrl.trim(),
+            autoSync,
+          }),
+        }).catch(() => undefined);
+      }
+    }
+
+    async function syncCatalogState() {
+      const localSource = catalogSourceRef.current;
+      const localRecords = catalogProductsRef.current;
+
+      if (!userUid) {
+        if (
+          (localSource.sources && localSource.sources.length > 0) ||
+          localSource.sheetUrl.trim() ||
+          localRecords.length > 0
+        ) {
+          await warmServerCatalog(
+            localSource.sources || [],
+            localRecords,
+            localSource.sheetUrl,
+            localSource.autoSync
+          );
+        }
+        return;
+      }
+
+      try {
+        const [srcSnap, recSnap] = await Promise.all([
+          getDoc(doc(db, 'catalogSources', WORKSPACE_ID)),
+          getDocs(query(collection(db, 'catalogProducts'), limit(500))),
+        ]);
+
+        if (!active) return;
+
+        const remoteSrc = srcSnap.exists()
+          ? (srcSnap.data() as Partial<CatalogSourceConfig>)
+          : null;
+        const remoteRecords: CatalogProduct[] = recSnap.docs.map((d) => {
+          const raw = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            name: String(raw.name ?? ''),
+            price: String(raw.price ?? ''),
+            description: String(raw.description ?? ''),
+            category:
+              typeof raw.category === 'string' && raw.category
+                ? raw.category
+                : undefined,
+            stock:
+              typeof raw.stock === 'string' && raw.stock ? raw.stock : undefined,
+            sku: typeof raw.sku === 'string' && raw.sku ? raw.sku : undefined,
+            imageUrl:
+              typeof raw.imageUrl === 'string' && raw.imageUrl
+                ? raw.imageUrl
+                : undefined,
+            fields:
+              raw.fields && typeof raw.fields === 'object'
+                ? (raw.fields as Record<string, string>)
+                : undefined,
+            sourceId:
+              typeof raw.sourceId === 'string' ? raw.sourceId : undefined,
+            sourceName:
+              typeof raw.sourceName === 'string' ? raw.sourceName : undefined,
+            updatedAt:
+              typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined,
+          };
+        });
+
+        const hasRemote =
+          remoteRecords.length > 0 ||
+          Boolean(remoteSrc?.sheetUrl) ||
+          (Array.isArray(remoteSrc?.sources) && remoteSrc.sources.length > 0);
+
+        if (hasRemote) {
+          const nextSource: CatalogSourceConfig = {
+            sheetUrl:
+              typeof remoteSrc?.sheetUrl === 'string'
+                ? remoteSrc.sheetUrl
+                : '',
+            autoSync: Boolean(remoteSrc?.autoSync),
+            lastSyncedAt:
+              typeof remoteSrc?.lastSyncedAt === 'string'
+                ? remoteSrc.lastSyncedAt
+                : undefined,
+            productCount: remoteRecords.length,
+            sources: Array.isArray(remoteSrc?.sources)
+              ? remoteSrc.sources
+              : [],
+          };
+          setCatalogSource(nextSource);
+          setCatalogProducts(remoteRecords);
+          await warmServerCatalog(
+            nextSource.sources || [],
+            remoteRecords,
+            nextSource.sheetUrl,
+            nextSource.autoSync
+          );
+        } else if (
+          localRecords.length > 0 ||
+          (localSource.sources && localSource.sources.length > 0) ||
+          localSource.sheetUrl.trim()
+        ) {
+          await setDoc(
+            doc(db, 'catalogSources', WORKSPACE_ID),
+            stripUndefinedFields({
+              sheetUrl: localSource.sheetUrl,
+              autoSync: localSource.autoSync,
+              lastSyncedAt:
+                localSource.lastSyncedAt || new Date().toISOString(),
+              productCount: localRecords.length,
+              sources: localSource.sources || [],
+            })
+          );
+          for (let i = 0; i < localRecords.length; i += 400) {
+            const batch = writeBatch(db);
+            for (const rec of localRecords.slice(i, i + 400)) {
+              batch.set(
+                doc(db, 'catalogProducts', sanitizeFirestoreDocId(rec.id)),
+                stripUndefinedFields({ ...rec })
+              );
+            }
+            await batch.commit();
+          }
+          await warmServerCatalog(
+            localSource.sources || [],
+            localRecords,
+            localSource.sheetUrl,
+            localSource.autoSync
+          );
+        }
+      } catch (err) {
+        console.warn('Could not sync data sheets from Firestore:', err);
+      }
+    }
+
+    void syncCatalogState();
+
+    return () => {
+      active = false;
+    };
+  }, [userUid, hydrated]);
 
   const userEmail = user?.email || 'admin@waflow.ai';
   const roleLabel = 'Owner';
@@ -416,6 +830,22 @@ export default function WaFlowApp() {
     }).catch((err) => {
       console.warn('Could not sync agentConfig to Firestore:', err);
     });
+    void user
+      .getIdToken()
+      .then((idToken) =>
+        fetch('/api/whatsapp/vault', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            action: 'sync-agent',
+            agentConfig: cfg,
+          }),
+        })
+      )
+      .catch(() => undefined);
   };
 
   const handleSelectStore = (storeId: string) => {
@@ -587,6 +1017,212 @@ export default function WaFlowApp() {
     showToast(uiLang === 'bn' ? 'অর্ডারটি মুছে ফেলা হয়েছে।' : 'Order deleted.');
   };
 
+  const syncCatalogSourceToFirestore = async (nextSrc: CatalogSourceConfig) => {
+    setCatalogSource(nextSrc);
+    if (!user) return;
+    try {
+      await setDoc(
+        doc(db, 'catalogSources', WORKSPACE_ID),
+        stripUndefinedFields({
+          sheetUrl: nextSrc.sheetUrl,
+          autoSync: nextSrc.autoSync,
+          lastSyncedAt: nextSrc.lastSyncedAt || new Date().toISOString(),
+          productCount: nextSrc.productCount ?? catalogProducts.length,
+          sources: nextSrc.sources || [],
+        })
+      );
+    } catch (err) {
+      handleFirestoreError(
+        err,
+        OperationType.WRITE,
+        `catalogSources/${WORKSPACE_ID}`
+      );
+    }
+  };
+
+  const handleUpsertCatalogSourceRecords = async (
+    entry: CatalogSourceEntry,
+    records: CatalogProduct[],
+    toastMsg?: string
+  ) => {
+    const taggedRecords: CatalogProduct[] = records.slice(0, 500).map((r) => ({
+      ...r,
+      sourceId: entry.id,
+      sourceName: entry.name,
+    }));
+
+    const otherRecords = catalogProducts.filter(
+      (r) => r.sourceId !== entry.id
+    );
+    const nextRecords = [...taggedRecords, ...otherRecords].slice(0, 500);
+
+    const existingSources = catalogSource.sources || [];
+    const otherSources = existingSources.filter((s) => s.id !== entry.id);
+    const nextSources = [entry, ...otherSources];
+    const nextSource: CatalogSourceConfig = {
+      sheetUrl:
+        entry.kind === 'sheet' && entry.url
+          ? entry.url
+          : catalogSource.sheetUrl,
+      autoSync:
+        entry.kind === 'sheet'
+          ? Boolean(entry.autoSync)
+          : catalogSource.autoSync,
+      lastSyncedAt: entry.lastSyncedAt || new Date().toISOString(),
+      productCount: nextRecords.length,
+      sources: nextSources,
+    };
+
+    setCatalogProducts(nextRecords);
+    setCatalogSource(nextSource);
+
+    if (user) {
+      try {
+        const staleSnap = await getDocs(
+          query(
+            collection(db, 'catalogProducts'),
+            where('sourceId', '==', entry.id),
+            limit(500)
+          )
+        );
+        if (!staleSnap.empty) {
+          for (let i = 0; i < staleSnap.docs.length; i += 400) {
+            const batch = writeBatch(db);
+            staleSnap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+            await batch.commit();
+          }
+        }
+        for (let i = 0; i < taggedRecords.length; i += 400) {
+          const batch = writeBatch(db);
+          for (const rec of taggedRecords.slice(i, i + 400)) {
+            batch.set(
+              doc(db, 'catalogProducts', sanitizeFirestoreDocId(rec.id)),
+              stripUndefinedFields({ ...rec })
+            );
+          }
+          await batch.commit();
+        }
+        await setDoc(
+          doc(db, 'catalogSources', WORKSPACE_ID),
+          stripUndefinedFields({
+            sheetUrl: nextSource.sheetUrl,
+            autoSync: nextSource.autoSync,
+            lastSyncedAt: nextSource.lastSyncedAt,
+            productCount: nextRecords.length,
+            sources: nextSources,
+          })
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, 'catalogProducts');
+      }
+    }
+
+    showToast(toastMsg);
+  };
+
+  const handleRemoveCatalogSource = async (sourceId: string) => {
+    const removed = (catalogSource.sources || []).find((s) => s.id === sourceId);
+    const nextSources = (catalogSource.sources || []).filter(
+      (s) => s.id !== sourceId
+    );
+    const nextRecords =
+      sourceId === 'legacy_import'
+        ? []
+        : catalogProducts.filter((r) => r.sourceId !== sourceId);
+    const nextSource: CatalogSourceConfig = {
+      sheetUrl:
+        removed?.kind === 'sheet' || sourceId === 'sheet_primary'
+          ? ''
+          : catalogSource.sheetUrl,
+      autoSync:
+        removed?.kind === 'sheet' || sourceId === 'sheet_primary'
+          ? false
+          : catalogSource.autoSync,
+      lastSyncedAt: catalogSource.lastSyncedAt,
+      productCount: nextRecords.length,
+      sources: nextSources,
+    };
+
+    setCatalogProducts(nextRecords);
+    setCatalogSource(nextSource);
+
+    if (user) {
+      try {
+        const matchSnap = await getDocs(
+          query(
+            collection(db, 'catalogProducts'),
+            where('sourceId', '==', sourceId),
+            limit(500)
+          )
+        );
+        if (!matchSnap.empty) {
+          for (let i = 0; i < matchSnap.docs.length; i += 400) {
+            const batch = writeBatch(db);
+            matchSnap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+            await batch.commit();
+          }
+        }
+        await setDoc(
+          doc(db, 'catalogSources', WORKSPACE_ID),
+          stripUndefinedFields({
+            sheetUrl: nextSource.sheetUrl,
+            autoSync: nextSource.autoSync,
+            lastSyncedAt: nextSource.lastSyncedAt || new Date().toISOString(),
+            productCount: nextRecords.length,
+            sources: nextSources,
+          })
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, 'catalogProducts');
+      }
+    }
+
+    showToast(
+      uiLang === 'bn' ? 'ফাইল/লিংক মুছে ফেলা হয়েছে।' : 'Data source removed.'
+    );
+  };
+
+  const handleClearAllCatalog = async () => {
+    const clearedSource: CatalogSourceConfig = {
+      sheetUrl: '',
+      autoSync: false,
+      sources: [],
+      productCount: 0,
+    };
+    setCatalogProducts([]);
+    setCatalogSource(clearedSource);
+
+    if (user) {
+      try {
+        const allSnap = await getDocs(
+          query(collection(db, 'catalogProducts'), limit(500))
+        );
+        if (!allSnap.empty) {
+          for (let i = 0; i < allSnap.docs.length; i += 400) {
+            const batch = writeBatch(db);
+            allSnap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+            await batch.commit();
+          }
+        }
+        await setDoc(doc(db, 'catalogSources', WORKSPACE_ID), {
+          sheetUrl: '',
+          autoSync: false,
+          lastSyncedAt: new Date().toISOString(),
+          productCount: 0,
+          sources: [],
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, 'catalogProducts');
+      }
+    }
+
+    showToast(
+      uiLang === 'bn'
+        ? 'সব ডাটা সোর্স মুছে ফেলা হয়েছে।'
+        : 'All data sources cleared.'
+    );
+  };
+
   const unreadTotal = conversations.reduce((acc, c) => acc + c.unreadCount, 0);
   const pendingOrdersCount = orders.filter((o) => o.status === 'pending').length;
   const navStrings = UI_STRINGS[uiLang].nav;
@@ -675,6 +1311,7 @@ export default function WaFlowApp() {
               conversations={conversations}
               readiness={readiness}
               catalogCount={catalogProducts.length}
+              catalogSourcesCount={catalogSource.sources?.length ?? 0}
               ordersCount={orders.length}
               pendingOrdersCount={pendingOrdersCount}
               storesCount={stores.length}
@@ -718,6 +1355,7 @@ export default function WaFlowApp() {
               key={activeStoreId}
               config={agentConfig}
               catalogProducts={catalogProducts}
+              catalogSource={catalogSource}
               uiLang={uiLang}
               onNavigate={setActiveTab}
               onOrderCaptured={(draft) => {
@@ -730,6 +1368,7 @@ export default function WaFlowApp() {
               conversations={conversations}
               selectedThreadId={selectedThreadId}
               uiLang={uiLang}
+              onNavigateConnect={() => setActiveTab('connect')}
               onSelectThread={(id) => {
                 setSelectedThreadId(id);
                 setConversations((prev) =>
@@ -737,6 +1376,18 @@ export default function WaFlowApp() {
                     c.id === id && c.unreadCount > 0 ? { ...c, unreadCount: 0 } : c
                   )
                 );
+                if (user) {
+                  void user.getIdToken().then((idToken) =>
+                    fetch('/api/whatsapp/inbox', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${idToken}`,
+                      },
+                      body: JSON.stringify({ threadId: id, unreadCount: 0 }),
+                    })
+                  ).catch(() => undefined);
+                }
                 if (user && firestoreThreadIdsRef.current.has(id)) {
                   void updateDoc(doc(db, 'conversations', id), {
                     unreadCount: 0,
@@ -751,6 +1402,18 @@ export default function WaFlowApp() {
                 setConversations((prev) =>
                   prev.map((c) => (c.id === id ? { ...c, aiEnabled: nextAi } : c))
                 );
+                if (user) {
+                  void user.getIdToken().then((idToken) =>
+                    fetch('/api/whatsapp/inbox', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${idToken}`,
+                      },
+                      body: JSON.stringify({ threadId: id, aiEnabled: nextAi }),
+                    })
+                  ).catch(() => undefined);
+                }
                 if (user && firestoreThreadIdsRef.current.has(id)) {
                   void updateDoc(doc(db, 'conversations', id), {
                     aiEnabled: nextAi,
@@ -766,6 +1429,18 @@ export default function WaFlowApp() {
                 setConversations((prev) =>
                   prev.map((c) => (c.id === id ? { ...c, status: nextStatus } : c))
                 );
+                if (user) {
+                  void user.getIdToken().then((idToken) =>
+                    fetch('/api/whatsapp/inbox', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${idToken}`,
+                      },
+                      body: JSON.stringify({ threadId: id, status: nextStatus }),
+                    })
+                  ).catch(() => undefined);
+                }
                 if (user && firestoreThreadIdsRef.current.has(id)) {
                   void updateDoc(doc(db, 'conversations', id), {
                     status: nextStatus,
@@ -775,42 +1450,115 @@ export default function WaFlowApp() {
                 }
               }}
               onSendHumanReply={(id, text) => {
-                const timestamp = new Date().toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                });
-                const newMsg = {
-                  id: `m-${Date.now()}`,
-                  role: 'human' as const,
-                  text,
-                  timestamp,
-                };
-                const existingThread = conversations.find((c) => c.id === id);
-                const nextMessages = existingThread
-                  ? [...existingThread.messages, newMsg]
-                  : [newMsg];
-                setConversations((prev) =>
-                  prev.map((c) => {
-                    if (c.id !== id) return c;
-                    return {
-                      ...c,
-                      aiEnabled: false,
-                      unreadCount: 0,
-                      lastMessageAt: timestamp,
-                      messages: nextMessages,
-                    };
-                  })
-                );
-                if (user && firestoreThreadIdsRef.current.has(id)) {
-                  void updateDoc(doc(db, 'conversations', id), {
-                    aiEnabled: false,
-                    unreadCount: 0,
-                    lastMessageAt: timestamp,
-                    messages: nextMessages,
-                  }).catch((err) => {
-                    console.warn('Could not save human reply in Firestore:', err);
+                void (async () => {
+                  const sentAt = new Date().toISOString();
+                  const timestamp = new Date().toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
                   });
-                }
+                  const existingThread = conversations.find((c) => c.id === id);
+                  const tempId = `m-${Date.now()}`;
+                  const newMsg: ChatMessage = {
+                    id: tempId,
+                    role: 'human' as const,
+                    text,
+                    timestamp,
+                    sentAt,
+                    messageType: 'text',
+                    deliveryStatus: 'sent' as const,
+                  };
+                  const nextMessages = existingThread
+                    ? [...existingThread.messages, newMsg]
+                    : [newMsg];
+
+                  setConversations((prev) =>
+                    prev.map((c) => {
+                      if (c.id !== id) return c;
+                      return {
+                        ...c,
+                        aiEnabled: false,
+                        unreadCount: 0,
+                        lastMessageAt: timestamp,
+                        lastMessageIso: sentAt,
+                        messages: nextMessages,
+                      };
+                    })
+                  );
+
+                  let finalMsg = newMsg;
+                  if (user && existingThread) {
+                    try {
+                      const idToken = await user.getIdToken();
+                      const res = await fetch('/api/whatsapp/send', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${idToken}`,
+                        },
+                        body: JSON.stringify({
+                          to: existingThread.waId || existingThread.phoneNumber,
+                          text,
+                          threadId: id,
+                        }),
+                      });
+                      const data = (await res.json()) as {
+                        metaMessageId?: string;
+                        error?: string;
+                      };
+                      if (!res.ok) {
+                        showToast(
+                          data.error ||
+                            (uiLang === 'bn'
+                              ? 'WhatsApp-এ মেসেজ পাঠানো যায়নি।'
+                              : 'Could not send via Meta WhatsApp API.')
+                        );
+                      } else if (data.metaMessageId) {
+                        finalMsg = {
+                          ...newMsg,
+                          metaMessageId: data.metaMessageId,
+                        };
+                      }
+                    } catch {
+                      showToast(
+                        uiLang === 'bn'
+                          ? 'WhatsApp-এ মেসেজ পাঠাতে সমস্যা হয়েছে।'
+                          : 'Failed to dispatch reply to WhatsApp.'
+                      );
+                    }
+                  }
+
+                  const persistedMessages = existingThread
+                    ? [...existingThread.messages, finalMsg]
+                    : [finalMsg];
+
+                  if (user) {
+                    void setDoc(
+                      doc(db, 'conversations', sanitizeFirestoreDocId(id)),
+                      stripUndefinedFields({
+                        customerName:
+                          existingThread?.customerName ||
+                          existingThread?.phoneNumber ||
+                          id,
+                        phoneNumber: existingThread?.phoneNumber || `+${id}`,
+                        waId: existingThread?.waId || id,
+                        source: existingThread?.source || 'meta_whatsapp',
+                        businessPhoneDisplay: existingThread?.businessPhoneDisplay,
+                        phoneNumberId: existingThread?.phoneNumberId,
+                        aiEnabled: false,
+                        unreadCount: 0,
+                        status: existingThread?.status || 'open',
+                        lastMessageAt: timestamp,
+                        lastMessageIso: sentAt,
+                        lastCustomerMessageIso:
+                          existingThread?.lastCustomerMessageIso,
+                        messages: persistedMessages.slice(-100),
+                      }),
+                      { merge: true }
+                    ).catch((err) => {
+                      console.warn('Could not save human reply in Firestore:', err);
+                    });
+                  }
+                })();
               }}
             />
           )}
@@ -833,9 +1581,6 @@ export default function WaFlowApp() {
               items={agentConfig.knowledgeBase}
               catalogProducts={catalogProducts}
               catalogSource={catalogSource}
-              systemInstructions={agentConfig.systemInstructions}
-              fallbackMessage={agentConfig.fallbackMessage}
-              welcomeMessage={agentConfig.welcomeMessage}
               uiLang={uiLang}
               onChangeItems={(nextKb, toastMessage) => {
                 handleSaveConfig(
@@ -843,41 +1588,10 @@ export default function WaFlowApp() {
                   toastMessage
                 );
               }}
-              onSaveCatalogSource={async (nextSrc: CatalogSourceConfig) => {
-                setCatalogSource(nextSrc);
-              }}
-              onReplaceCatalogProducts={async (
-                nextProducts: CatalogProduct[],
-                toastMsg?: string
-              ) => {
-                setCatalogProducts(nextProducts);
-                showToast(toastMsg);
-              }}
-              onDeleteCatalogProduct={async (id: string) => {
-                setCatalogProducts((prev) => prev.filter((p) => p.id !== id));
-                showToast(
-                  uiLang === 'bn' ? 'প্রোডাক্ট মুছে ফেলা হয়েছে।' : 'Product removed.'
-                );
-              }}
-              onClearCatalog={async () => {
-                setCatalogProducts([]);
-                showToast(
-                  uiLang === 'bn' ? 'ক্যাটালগ খালি করা হয়েছে।' : 'Catalog cleared.'
-                );
-              }}
-              onSaveInstructions={(next) => {
-                handleSaveConfig(
-                  {
-                    ...agentConfig,
-                    systemInstructions: next.systemInstructions,
-                    fallbackMessage: next.fallbackMessage,
-                    welcomeMessage: next.welcomeMessage,
-                  },
-                  uiLang === 'bn'
-                    ? 'AI ইনস্ট্রাকশন সেভ হয়েছে।'
-                    : 'AI instructions saved.'
-                );
-              }}
+              onSaveCatalogSource={syncCatalogSourceToFirestore}
+              onUpsertSourceRecords={handleUpsertCatalogSourceRecords}
+              onRemoveCatalogSource={handleRemoveCatalogSource}
+              onClearCatalog={handleClearAllCatalog}
             />
           )}
           {activeTab === 'connect' && (

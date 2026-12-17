@@ -1,14 +1,70 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { verifyWorkspaceRequest } from '@/lib/auth-server';
 import { encryptSecret, maskSecret } from '@/lib/crypto-vault';
+import {
+  cacheLiveAgentConfigInMemory,
+  cacheWhatsAppCredentialsInMemory,
+  resolveWhatsAppCredentials,
+  syncEncryptedWhatsAppVault,
+} from '@/lib/whatsapp-credentials';
+import type { AgentConfig } from '@/lib/types';
+
+export async function GET(req: NextRequest) {
+  const verified = await verifyWorkspaceRequest(req);
+  if (!verified) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const creds = await resolveWhatsAppCredentials();
+  return NextResponse.json({
+    configured: Boolean(creds.accessToken && creds.phoneNumberId && creds.verifyToken),
+    hasAccessToken: Boolean(creds.accessToken),
+    phoneNumberId: creds.phoneNumberId,
+    apiVersion: creds.apiVersion,
+    source: creds.source,
+  });
+}
 
 export async function POST(req: NextRequest) {
+  const verified = await verifyWorkspaceRequest(req);
+  if (!verified) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
   try {
     const body = (await req.json()) as {
+      action?: 'save' | 'sync' | 'sync-agent';
       accessToken?: string;
       phoneNumberId?: string;
       verifyToken?: string;
       apiVersion?: string;
+      encryptedAccessToken?: unknown;
+      encryptedVerifyToken?: unknown;
+      agentConfig?: AgentConfig;
     };
+
+    if (body.action === 'sync') {
+      const synced = syncEncryptedWhatsAppVault({
+        encryptedAccessToken: body.encryptedAccessToken,
+        encryptedVerifyToken: body.encryptedVerifyToken,
+        phoneNumberId: body.phoneNumberId,
+        apiVersion: body.apiVersion,
+      });
+      return NextResponse.json({
+        configured: Boolean(
+          synced.accessToken && synced.phoneNumberId && synced.verifyToken
+        ),
+        phoneNumberId: synced.phoneNumberId,
+        apiVersion: synced.apiVersion,
+      });
+    }
+
+    if (body.action === 'sync-agent') {
+      if (body.agentConfig && typeof body.agentConfig === 'object') {
+        cacheLiveAgentConfigInMemory(body.agentConfig);
+      }
+      return NextResponse.json({ synced: true });
+    }
 
     const normalizeText = (val: unknown) =>
       typeof val === 'string'
@@ -59,6 +115,13 @@ export async function POST(req: NextRequest) {
 
     const encryptedAccessToken = encryptSecret(accessToken);
     const encryptedVerifyToken = encryptSecret(verifyToken);
+
+    cacheWhatsAppCredentialsInMemory({
+      accessToken,
+      phoneNumberId,
+      verifyToken,
+      apiVersion,
+    });
 
     return NextResponse.json({
       encryptedAccessToken,

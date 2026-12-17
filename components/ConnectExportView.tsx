@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { doc, getDoc, setDoc, deleteDoc } from 'firebase/firestore';
-import { db } from '@/lib/firebase';
+import { auth, db } from '@/lib/firebase';
 import {
   AlertCircle,
   Check,
@@ -18,9 +18,13 @@ import {
 import { UI_STRINGS, type UiLang } from '@/lib/i18n';
 import {
   CUSTOM_MODEL_SENTINEL,
+  DEFAULT_AI_PROVIDER,
+  DEFAULT_GEMINI_MODEL,
   DEFAULT_ROUTER_MESH_ENDPOINT,
   DEFAULT_ROUTER_MESH_MODEL,
+  GEMINI_MODELS,
   ROUTER_MESH_MODELS,
+  type AiProvider,
   type RouterMeshPublicStatus,
 } from '@/lib/ai-router-shared';
 import type { AgentConfig } from '@/lib/types';
@@ -43,11 +47,20 @@ export default function ConnectExportView({
   const [verifyToken, setVerifyToken] = useState('waflow_secure_verify_token_2026');
   const [saving, setSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [waVaultStatus, setWaVaultStatus] = useState<{
+    configured: boolean;
+    phoneNumberId: string | null;
+    accessTokenMasked: string | null;
+  } | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState('/api/whatsapp/webhook');
 
-  // Router Mesh AI Engine state
-  const [routerEnabled, setRouterEnabled] = useState(false);
+  // Dual AI Engine state (Router Mesh + Gemini)
+  const [activeProvider, setActiveProvider] =
+    useState<AiProvider>(DEFAULT_AI_PROVIDER);
+
+  // Router Mesh fields
   const [routerEndpoint, setRouterEndpoint] = useState(
     DEFAULT_ROUTER_MESH_ENDPOINT
   );
@@ -56,12 +69,24 @@ export default function ConnectExportView({
     DEFAULT_ROUTER_MESH_MODEL
   );
   const [customModel, setCustomModel] = useState('');
+
+  // Gemini fields
+  const [geminiApiKey, setGeminiApiKey] = useState('');
+  const [selectedGeminiModel, setSelectedGeminiModel] =
+    useState(DEFAULT_GEMINI_MODEL);
+  const [customGeminiModel, setCustomGeminiModel] = useState('');
+
   const [routerStatus, setRouterStatus] = useState<RouterMeshPublicStatus>({
+    activeProvider: DEFAULT_AI_PROVIDER,
     enabled: false,
     endpointUrl: DEFAULT_ROUTER_MESH_ENDPOINT,
     model: DEFAULT_ROUTER_MESH_MODEL,
     hasApiKey: false,
     apiKeyMasked: null,
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    hasGeminiApiKey: false,
+    geminiApiKeyMasked: null,
+    geminiEnvConfigured: false,
     source: 'none',
   });
   const [routerSaving, setRouterSaving] = useState(false);
@@ -70,18 +95,29 @@ export default function ConnectExportView({
     text: string;
   } | null>(null);
 
-  const effectiveModel =
+  const effectiveRouterModel =
     selectedPresetModel === CUSTOM_MODEL_SENTINEL
       ? customModel.trim() || DEFAULT_ROUTER_MESH_MODEL
       : selectedPresetModel;
 
+  const effectiveGeminiModel =
+    selectedGeminiModel === CUSTOM_MODEL_SENTINEL
+      ? customGeminiModel.trim() || DEFAULT_GEMINI_MODEL
+      : selectedGeminiModel;
+
   function applyStatusToForm(status: RouterMeshPublicStatus) {
     setRouterStatus(status);
-    setRouterEnabled(status.enabled);
+    setActiveProvider(
+      status.activeProvider === 'router-mesh' || status.enabled
+        ? 'router-mesh'
+        : 'gemini'
+    );
     setRouterEndpoint(status.endpointUrl || DEFAULT_ROUTER_MESH_ENDPOINT);
 
-    const matchedPreset = ROUTER_MESH_MODELS.some((m) => m.id === status.model);
-    if (matchedPreset) {
+    const matchedRouterPreset = ROUTER_MESH_MODELS.some(
+      (m) => m.id === status.model
+    );
+    if (matchedRouterPreset) {
       setSelectedPresetModel(status.model);
       setCustomModel('');
     } else if (status.model) {
@@ -91,12 +127,55 @@ export default function ConnectExportView({
       setSelectedPresetModel(DEFAULT_ROUTER_MESH_MODEL);
       setCustomModel('');
     }
+
+    const matchedGeminiPreset = GEMINI_MODELS.some(
+      (m) => m.id === status.geminiModel
+    );
+    if (matchedGeminiPreset) {
+      setSelectedGeminiModel(status.geminiModel);
+      setCustomGeminiModel('');
+    } else if (status.geminiModel) {
+      setSelectedGeminiModel(CUSTOM_MODEL_SENTINEL);
+      setCustomGeminiModel(status.geminiModel);
+    } else {
+      setSelectedGeminiModel(DEFAULT_GEMINI_MODEL);
+      setCustomGeminiModel('');
+    }
   }
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
       setWebhookUrl(`${window.location.origin}/api/whatsapp/webhook`);
     }
+
+    let active = true;
+    async function loadWhatsAppStatus() {
+      try {
+        const token = await auth.currentUser?.getIdToken();
+        if (!token) return;
+        const res = await fetch('/api/whatsapp/vault', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        if (res.ok && active) {
+          const data = (await res.json()) as {
+            configured: boolean;
+            phoneNumberId: string | null;
+            accessTokenMasked: string | null;
+          };
+          setWaVaultStatus(data);
+          if (data.phoneNumberId) {
+            setPhoneNumberId((prev) => prev || data.phoneNumberId || '');
+          }
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    void loadWhatsAppStatus();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -109,7 +188,11 @@ export default function ConnectExportView({
           ? ((await res.json()) as RouterMeshPublicStatus)
           : null;
 
-        if (active && serverStatus && serverStatus.hasApiKey) {
+        if (
+          active &&
+          serverStatus &&
+          (serverStatus.hasApiKey || serverStatus.hasGeminiApiKey)
+        ) {
           applyStatusToForm(serverStatus);
           return;
         }
@@ -118,17 +201,21 @@ export default function ConnectExportView({
         const snap = await getDoc(doc(db, 'secrets', 'aiRouter'));
         if (snap.exists()) {
           const data = snap.data() as Record<string, unknown>;
-          if (data.encryptedApiKey) {
+          if (data.encryptedApiKey || data.encryptedGeminiApiKey) {
             const syncRes = await fetch('/api/ai-router', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 action: 'sync',
+                activeProvider: data.activeProvider,
                 enabled: data.enabled,
                 endpointUrl: data.endpointUrl,
                 model: data.model,
                 encryptedApiKey: data.encryptedApiKey,
                 apiKeyMasked: data.apiKeyMasked,
+                geminiModel: data.geminiModel,
+                encryptedGeminiApiKey: data.encryptedGeminiApiKey,
+                geminiApiKeyMasked: data.geminiApiKeyMasked,
                 updatedAt: data.updatedAt,
               }),
             });
@@ -156,7 +243,7 @@ export default function ConnectExportView({
     };
   }, []);
 
-  const handleSaveRouterMesh = async (e: React.FormEvent) => {
+  const handleSaveAiProviders = async (e: React.FormEvent) => {
     e.preventDefault();
     setRouterSaving(true);
     setRouterBanner(null);
@@ -167,10 +254,13 @@ export default function ConnectExportView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'save',
-          enabled: routerEnabled,
+          activeProvider,
+          enabled: activeProvider === 'router-mesh',
           endpointUrl: routerEndpoint.trim() || DEFAULT_ROUTER_MESH_ENDPOINT,
-          model: effectiveModel,
+          model: effectiveRouterModel,
           apiKey: routerApiKey,
+          geminiModel: effectiveGeminiModel,
+          geminiApiKey,
         }),
       });
 
@@ -184,8 +274,8 @@ export default function ConnectExportView({
         throw new Error(
           payload.error ||
             (isBn
-              ? 'রাউটার মেশ কনফিগারেশন সেভ করা যায়নি।'
-              : 'Failed to save Router Mesh configuration.')
+              ? 'AI প্রোভাইডার কনফিগারেশন সেভ করা যায়নি।'
+              : 'Failed to save AI provider configuration.')
         );
       }
 
@@ -193,21 +283,23 @@ export default function ConnectExportView({
         try {
           await setDoc(doc(db, 'secrets', 'aiRouter'), payload.clientRecord);
         } catch (fsErr) {
-          console.warn('Could not mirror Router Mesh vault to Firestore:', fsErr);
+          console.warn('Could not mirror AI provider vault to Firestore:', fsErr);
         }
       }
 
       applyStatusToForm(payload.status);
       setRouterApiKey('');
+      setGeminiApiKey('');
       setRouterBanner({
         type: 'success',
-        text: payload.status.enabled
-          ? isBn
-            ? `রাউটার মেশ (${payload.status.model}) চালু ও অ্যাপ্লাই হয়েছে।`
-            : `Router Mesh enabled and applied with model ${payload.status.model}.`
-          : isBn
-          ? 'রাউটার মেশ তথ্য সেভ হয়েছে (বর্তমানে বিল্ট-ইন Gemini চালু আছে)।'
-          : 'Router Mesh credentials saved (built-in Gemini remains active while toggle is off).',
+        text:
+          payload.status.activeProvider === 'router-mesh'
+            ? isBn
+              ? `Router Mesh (${payload.status.model}) অ্যাক্টিভ ও অ্যাপ্লাই হয়েছে।`
+              : `Router Mesh enabled and applied with model ${payload.status.model}.`
+            : isBn
+            ? `Gemini (${payload.status.geminiModel}) অ্যাক্টিভ ও অ্যাপ্লাই হয়েছে।`
+            : `Gemini enabled and applied with model ${payload.status.geminiModel}.`,
       });
     } catch (err) {
       setRouterBanner({
@@ -216,38 +308,55 @@ export default function ConnectExportView({
           err instanceof Error
             ? err.message
             : isBn
-            ? 'রাউটার মেশ সেভ করতে সমস্যা হয়েছে।'
-            : 'Error saving Router Mesh configuration.',
+            ? 'AI প্রোভাইডার সেভ করতে সমস্যা হয়েছে।'
+            : 'Error saving AI provider configuration.',
       });
     } finally {
       setRouterSaving(false);
     }
   };
 
-  const handleClearRouterMesh = async () => {
+  const handleClearProviderKey = async (
+    target: 'router-mesh' | 'gemini'
+  ) => {
     setRouterSaving(true);
     setRouterBanner(null);
     try {
       const res = await fetch('/api/ai-router', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'clear' }),
+        body: JSON.stringify({ action: 'clear', target }),
       });
       const data = (await res.json()) as { status?: RouterMeshPublicStatus };
-      try {
-        await deleteDoc(doc(db, 'secrets', 'aiRouter'));
-      } catch {
-        // Ignore Firestore delete issue if not present
+      if (
+        data.status &&
+        !data.status.hasApiKey &&
+        !data.status.hasGeminiApiKey
+      ) {
+        try {
+          await deleteDoc(doc(db, 'secrets', 'aiRouter'));
+        } catch {
+          // Ignore Firestore delete issue if not present
+        }
       }
       if (data.status) {
         applyStatusToForm(data.status);
       }
-      setRouterApiKey('');
+      if (target === 'router-mesh') {
+        setRouterApiKey('');
+      } else {
+        setGeminiApiKey('');
+      }
       setRouterBanner({
         type: 'success',
-        text: isBn
-          ? 'রাউটার মেশ API মুছে ফেলা হয়েছে। বিল্ট-ইন Gemini ব্যবহার হচ্ছে।'
-          : 'Router Mesh credentials cleared. Using built-in Gemini.',
+        text:
+          target === 'router-mesh'
+            ? isBn
+              ? 'রাউটার মেশ API কী মুছে ফেলা হয়েছে।'
+              : 'Router Mesh API key cleared.'
+            : isBn
+            ? 'কাস্টম Gemini API কী মুছে ফেলা হয়েছে।'
+            : 'Custom Gemini API key cleared.',
       });
     } finally {
       setRouterSaving(false);
@@ -257,30 +366,60 @@ export default function ConnectExportView({
   const handleSaveVault = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setVaultError(null);
+    setSavedSuccess(false);
     try {
+      const token = await auth.currentUser?.getIdToken();
       const res = await fetch('/api/whatsapp/vault', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({ accessToken, phoneNumberId, verifyToken }),
       });
-      if (res.ok) {
-        const encryptedPayload = (await res.json()) as Record<string, unknown>;
-        try {
-          await setDoc(doc(db, 'secrets', 'whatsapp'), {
-            encryptedAccessToken: encryptedPayload.encryptedAccessToken,
-            encryptedVerifyToken: encryptedPayload.encryptedVerifyToken,
-            phoneNumberId: encryptedPayload.phoneNumberId,
-            apiVersion: encryptedPayload.apiVersion,
-            updatedAt: new Date().toISOString(),
-          });
-        } catch (fsErr) {
-          console.warn('Could not save WhatsApp vault to Firestore:', fsErr);
-        }
-        setSavedSuccess(true);
-        setTimeout(() => setSavedSuccess(false), 3000);
+      const encryptedPayload = (await res.json()) as Record<string, unknown>;
+      if (!res.ok) {
+        throw new Error(
+          typeof encryptedPayload.error === 'string'
+            ? encryptedPayload.error
+            : isBn
+            ? 'হোয়াটসঅ্যাপ তথ্য সেভ করা যায়নি।'
+            : 'Failed to save WhatsApp credentials.'
+        );
       }
+
+      try {
+        await setDoc(doc(db, 'secrets', 'whatsapp'), {
+          encryptedAccessToken: encryptedPayload.encryptedAccessToken,
+          encryptedVerifyToken: encryptedPayload.encryptedVerifyToken,
+          phoneNumberId: encryptedPayload.phoneNumberId,
+          apiVersion: encryptedPayload.apiVersion,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch (fsErr) {
+        console.warn('Could not save WhatsApp vault to Firestore:', fsErr);
+      }
+
+      setWaVaultStatus({
+        configured: true,
+        phoneNumberId: String(encryptedPayload.phoneNumberId || phoneNumberId),
+        accessTokenMasked:
+          typeof encryptedPayload.accessTokenMasked === 'string'
+            ? encryptedPayload.accessTokenMasked
+            : null,
+      });
+      setAccessToken('');
+      setSavedSuccess(true);
+      setTimeout(() => setSavedSuccess(false), 3500);
     } catch (err) {
-      console.error(err);
+      setVaultError(
+        err instanceof Error
+          ? err.message
+          : isBn
+          ? 'হোয়াটসঅ্যাপ তথ্য সেভ করতে সমস্যা হয়েছে।'
+          : 'Unable to save WhatsApp credentials.'
+      );
     } finally {
       setSaving(false);
     }
@@ -323,7 +462,7 @@ export default function ConnectExportView({
         <p className="text-sm text-slate-600 mt-1">{t.subtitle}</p>
       </div>
 
-      {/* Router Mesh External AI Engine Card */}
+      {/* Dual AI Engine Card: Router Mesh + Gemini */}
       <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
           <div className="space-y-1">
@@ -334,34 +473,74 @@ export default function ConnectExportView({
               <Cpu className="h-4.5 w-4.5 text-emerald-600 shrink-0" />
               <span>
                 {isBn
-                  ? 'রাউটার মেশ AI ইঞ্জিন (Custom API ও মডেল)'
-                  : 'Router Mesh AI Engine (API & Model)'}
+                  ? 'AI ইঞ্জিন প্রোভাইডার (রাউটার মেশ ও জেমিনি)'
+                  : 'AI Engine Providers (Router Mesh & Gemini)'}
               </span>
             </h2>
             <p className="text-xs text-slate-500">
               {isBn
-                ? 'আপনার Router Mesh ওয়েবসাইটের API কী পেস্ট করুন এবং ডান পাশে পছন্দের মডেল (যেমন Gemini 1.5 Flash Lite, 3.5 Flash Lite বা Hydrogen) সিলেক্ট করে চ্যাটবটে অ্যাপ্লাই করুন।'
-                : 'Paste your Router Mesh API key on the left, choose your model on the right (Gemini 1.5 Flash Lite, 3.5 Flash Lite, Hydrogen, or custom), and apply it to Live Simulator & WhatsApp auto-replies.'}
+                ? 'সিলেক্ট মেনু থেকে পছন্দের প্রোভাইডার (Gemini বা Router Mesh) বেছে নিন, নিচের বক্সে API কী ও মডেল দিয়ে "সেভ ও অ্যাপ্লাই করুন" ক্লিক করুন।'
+                : 'Select your preferred provider (Gemini or Router Mesh) from the menu, enter its API key and model below, and click Save & Apply.'}
             </p>
           </div>
 
-          <label className="inline-flex items-center gap-2.5 self-start shrink-0 min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={routerEnabled}
-              onChange={(e) => setRouterEnabled(e.target.checked)}
-              className="h-4 w-4 rounded accent-emerald-600 cursor-pointer"
-            />
-            <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">
-              {routerEnabled
+          <div className="shrink-0 min-w-[210px]">
+            <label
+              htmlFor="active-ai-provider"
+              className="block text-[11px] font-medium text-slate-500 mb-1"
+            >
+              {isBn ? 'প্রোভাইডার সিলেক্ট করুন' : 'Select AI Provider'}
+            </label>
+            <select
+              id="active-ai-provider"
+              value={activeProvider}
+              onChange={(e) =>
+                setActiveProvider(
+                  e.target.value === 'router-mesh' ? 'router-mesh' : 'gemini'
+                )
+              }
+              className="w-full px-3 py-2 border border-emerald-200 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-900 focus:border-emerald-600 focus:outline-none cursor-pointer"
+            >
+              <option value="gemini">
+                {isBn ? 'Gemini (Google AI)' : 'Gemini (Google AI)'}
+              </option>
+              <option value="router-mesh">
+                {isBn ? 'Router Mesh (Custom API)' : 'Router Mesh (Custom API)'}
+              </option>
+            </select>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+          <span>
+            {isBn ? 'বর্তমানে সেট করা:' : 'Currently active:'}{' '}
+            <strong className="font-semibold text-slate-900">
+              {routerStatus.activeProvider === 'router-mesh'
+                ? `Router Mesh · ${routerStatus.model}`
+                : `Gemini · ${routerStatus.geminiModel}`}
+            </strong>
+          </span>
+          <span className="font-mono text-[11px] text-slate-500">
+            {routerStatus.activeProvider === 'router-mesh'
+              ? routerStatus.hasApiKey
                 ? isBn
-                  ? 'রাউটার মেশ চালু'
-                  : 'Router Mesh ON'
+                  ? `API সেভ আছে (${routerStatus.apiKeyMasked})`
+                  : `Saved (${routerStatus.apiKeyMasked})`
                 : isBn
-                ? 'রাউটার মেশ বন্ধ'
-                : 'Router Mesh OFF'}
-            </span>
-          </label>
+                ? 'API কী প্রয়োজন'
+                : 'Key needed'
+              : routerStatus.hasGeminiApiKey
+              ? isBn
+                ? `API সেভ আছে (${routerStatus.geminiApiKeyMasked})`
+                : `Saved (${routerStatus.geminiApiKeyMasked})`
+              : routerStatus.geminiEnvConfigured
+              ? isBn
+                ? 'সার্ভার Gemini সক্রিয়'
+                : 'Server env active'
+              : isBn
+              ? 'API কী দিন'
+              : 'Add API key below'}
+          </span>
         </div>
 
         {routerBanner && (
@@ -381,99 +560,183 @@ export default function ConnectExportView({
           </div>
         )}
 
-        <form onSubmit={handleSaveRouterMesh} className="space-y-4">
-          {/* Endpoint URL */}
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5">
-              {isBn
-                ? 'রাউটার মেশ Endpoint URL (POST)'
-                : 'Router Mesh Completion Endpoint (POST)'}
-            </label>
-            <input
-              type="url"
-              value={routerEndpoint}
-              onChange={(e) => setRouterEndpoint(e.target.value)}
-              placeholder={DEFAULT_ROUTER_MESH_ENDPOINT}
-              className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm font-mono text-slate-800 focus:border-emerald-600 focus:outline-none"
-            />
-          </div>
-
-          {/* Left: API Key paste input | Right: Model Selector */}
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
-            <div className="md:col-span-7">
-              <div className="flex items-center justify-between gap-2 mb-1.5">
-                <label className="block text-xs font-medium text-slate-700">
+        <form onSubmit={handleSaveAiProviders} className="space-y-4">
+          {activeProvider === 'router-mesh' ? (
+            <>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   {isBn
-                    ? 'রাউটার মেশ API Key (এখানে পেস্ট করুন)'
-                    : 'Router Mesh API Key'}
+                    ? 'রাউটার মেশ Endpoint URL (POST)'
+                    : 'Router Mesh Completion Endpoint (POST)'}
                 </label>
-                {routerStatus.hasApiKey && routerStatus.apiKeyMasked && (
-                  <span className="text-[11px] font-mono text-emerald-700">
-                    {isBn ? 'সেভ আছে:' : 'Saved:'} {routerStatus.apiKeyMasked}
-                  </span>
-                )}
+                <input
+                  type="url"
+                  value={routerEndpoint}
+                  onChange={(e) => setRouterEndpoint(e.target.value)}
+                  placeholder={DEFAULT_ROUTER_MESH_ENDPOINT}
+                  className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm font-mono bg-white text-slate-800 focus:border-emerald-600 focus:outline-none"
+                />
               </div>
-              <input
-                type="password"
-                value={routerApiKey}
-                onChange={(e) => setRouterApiKey(e.target.value)}
-                autoComplete="off"
-                placeholder={
-                  routerStatus.hasApiKey
-                    ? isBn
-                      ? 'নতুন কী পেস্ট না করলে আগের সেভ করা কী ব্যবহার হবে'
-                      : 'Leave blank to keep saved key, or paste new rm_live_...'
-                    : 'rm_live_your_api_key'
-                }
-                className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm font-mono focus:border-emerald-600 focus:outline-none"
-              />
-            </div>
 
-            <div className="md:col-span-5">
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                {isBn ? 'মডেল সিলেক্ট করুন' : 'Select AI Model'}
-              </label>
-              <select
-                value={selectedPresetModel}
-                onChange={(e) => setSelectedPresetModel(e.target.value)}
-                className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm bg-white text-slate-900 focus:border-emerald-600 focus:outline-none"
-              >
-                {ROUTER_MESH_MODELS.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label} ({m.providerNote})
-                  </option>
-                ))}
-                <option value={CUSTOM_MODEL_SENTINEL}>
-                  {isBn
-                    ? 'কাস্টম মডেল আইডি লিখুন...'
-                    : 'Custom model ID...'}
-                </option>
-              </select>
-            </div>
-          </div>
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                <div className="md:col-span-7">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label className="block text-xs font-medium text-slate-700">
+                      {isBn
+                        ? 'রাউটার মেশ API Key'
+                        : 'Router Mesh API Key'}
+                    </label>
+                    {routerStatus.hasApiKey && routerStatus.apiKeyMasked && (
+                      <span className="text-[11px] font-mono text-emerald-700">
+                        {isBn ? 'সেভ আছে:' : 'Saved:'} {routerStatus.apiKeyMasked}
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    value={routerApiKey}
+                    onChange={(e) => setRouterApiKey(e.target.value)}
+                    autoComplete="off"
+                    placeholder={
+                      routerStatus.hasApiKey
+                        ? isBn
+                          ? 'নতুন কী না দিলে আগের সেভ করা কী থাকবে'
+                          : 'Leave blank to keep saved key, or paste new rm_live_...'
+                        : 'rm_live_your_api_key'
+                    }
+                    className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm font-mono bg-white focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
 
-          {selectedPresetModel === CUSTOM_MODEL_SENTINEL && (
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                {isBn ? 'কাস্টম মডেল আইডি' : 'Custom Model ID'}
-              </label>
-              <input
-                type="text"
-                value={customModel}
-                onChange={(e) => setCustomModel(e.target.value)}
-                placeholder="e.g., google/gemini-3.5-flash-lite or hydrogen"
-                className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm font-mono focus:border-emerald-600 focus:outline-none"
-              />
-            </div>
+                <div className="md:col-span-5">
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    {isBn ? 'মডেল সিলেক্ট করুন' : 'Select AI Model'}
+                  </label>
+                  <select
+                    value={selectedPresetModel}
+                    onChange={(e) => setSelectedPresetModel(e.target.value)}
+                    className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm bg-white text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  >
+                    {ROUTER_MESH_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label} ({m.providerNote})
+                      </option>
+                    ))}
+                    <option value={CUSTOM_MODEL_SENTINEL}>
+                      {isBn
+                        ? 'কাস্টম মডেল আইডি লিখুন...'
+                        : 'Custom model ID...'}
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              {selectedPresetModel === CUSTOM_MODEL_SENTINEL && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    {isBn
+                      ? 'কাস্টম রাউটার মেশ মডেল আইডি'
+                      : 'Custom Router Mesh Model ID'}
+                  </label>
+                  <input
+                    type="text"
+                    value={customModel}
+                    onChange={(e) => setCustomModel(e.target.value)}
+                    placeholder="e.g., google/gemini-3.5-flash-lite or hydrogen"
+                    className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm font-mono bg-white focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                <div className="md:col-span-7">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label className="block text-xs font-medium text-slate-700">
+                      {isBn ? 'জেমিনি API Key' : 'Gemini API Key'}
+                    </label>
+                    {routerStatus.hasGeminiApiKey &&
+                    routerStatus.geminiApiKeyMasked ? (
+                      <span className="text-[11px] font-mono text-emerald-700">
+                        {isBn ? 'সেভ আছে:' : 'Saved:'}{' '}
+                        {routerStatus.geminiApiKeyMasked}
+                      </span>
+                    ) : routerStatus.geminiEnvConfigured ? (
+                      <span className="text-[11px] font-mono text-slate-500">
+                        {isBn ? 'সার্ভার env সংযুক্ত' : 'Server env configured'}
+                      </span>
+                    ) : null}
+                  </div>
+                  <input
+                    type="password"
+                    value={geminiApiKey}
+                    onChange={(e) => setGeminiApiKey(e.target.value)}
+                    autoComplete="off"
+                    placeholder={
+                      routerStatus.hasGeminiApiKey
+                        ? isBn
+                          ? 'নতুন কী না দিলে আগের সেভ করা কী থাকবে'
+                          : 'Leave blank to keep saved key, or paste AIza...'
+                        : routerStatus.geminiEnvConfigured
+                        ? isBn
+                          ? 'ঐচ্ছিক: নিজস্ব AIza... কী ব্যবহার করতে পেস্ট করুন'
+                          : 'Optional: paste AIza... to override server key'
+                        : 'AIzaSy...'
+                    }
+                    className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm font-mono bg-white focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+
+                <div className="md:col-span-5">
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    {isBn ? 'মডেল সিলেক্ট করুন' : 'Select AI Model'}
+                  </label>
+                  <select
+                    value={selectedGeminiModel}
+                    onChange={(e) => setSelectedGeminiModel(e.target.value)}
+                    className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm bg-white text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  >
+                    {GEMINI_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label} ({m.providerNote})
+                      </option>
+                    ))}
+                    <option value={CUSTOM_MODEL_SENTINEL}>
+                      {isBn
+                        ? 'কাস্টম মডেল আইডি লিখুন...'
+                        : 'Custom model ID...'}
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              {selectedGeminiModel === CUSTOM_MODEL_SENTINEL && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    {isBn ? 'কাস্টম জেমিনি মডেল আইডি' : 'Custom Gemini Model ID'}
+                  </label>
+                  <input
+                    type="text"
+                    value={customGeminiModel}
+                    onChange={(e) => setCustomGeminiModel(e.target.value)}
+                    placeholder="e.g., gemini-3.5-flash-lite or gemini-4-hydrogen"
+                    className="w-full px-3.5 py-2.5 border border-slate-200 rounded-lg text-base sm:text-sm font-mono bg-white focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+              )}
+            </>
           )}
 
           <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2.5 pt-1">
             <div>
-              {routerStatus.hasApiKey && (
+              {((activeProvider === 'router-mesh' && routerStatus.hasApiKey) ||
+                (activeProvider === 'gemini' &&
+                  routerStatus.hasGeminiApiKey)) && (
                 <button
                   type="button"
                   disabled={routerSaving}
-                  onClick={() => void handleClearRouterMesh()}
+                  onClick={() => void handleClearProviderKey(activeProvider)}
                   className="w-full sm:w-auto min-h-[42px] px-3.5 py-2 border border-red-200 hover:bg-red-50 rounded-lg text-xs font-medium text-red-700 inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -507,16 +770,33 @@ export default function ConnectExportView({
         </div>
       )}
 
+      {vaultError && (
+        <div className="flex items-center gap-2 p-4 bg-red-50 border border-red-200 text-red-800 rounded-xl text-sm">
+          <AlertCircle className="h-4 w-4 text-red-600 shrink-0" />
+          <span>{vaultError}</span>
+        </div>
+      )}
+
       <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-6 space-y-5">
-        <div className="space-y-1">
-          <h2
-            className="text-base sm:text-lg font-semibold text-slate-900 flex items-center gap-2"
-            style={{ fontFamily: 'var(--font-display)' }}
-          >
-            <Key className="h-4.5 w-4.5 text-emerald-600 shrink-0" />
-            <span>{t.vaultTitle}</span>
-          </h2>
-          <p className="text-xs text-slate-500">{t.vaultEncryptedNote}</p>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="space-y-1">
+            <h2
+              className="text-base sm:text-lg font-semibold text-slate-900 flex items-center gap-2"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              <Key className="h-4.5 w-4.5 text-emerald-600 shrink-0" />
+              <span>{t.vaultTitle}</span>
+            </h2>
+            <p className="text-xs text-slate-500">{t.vaultEncryptedNote}</p>
+          </div>
+          {waVaultStatus?.configured && (
+            <span className="text-[11px] font-mono text-emerald-700">
+              {isBn ? 'সংযুক্ত' : 'Connected'} · ID {waVaultStatus.phoneNumberId}
+              {waVaultStatus.accessTokenMasked
+                ? ` (${waVaultStatus.accessTokenMasked})`
+                : ''}
+            </span>
+          )}
         </div>
 
         <form onSubmit={handleSaveVault} className="space-y-4">

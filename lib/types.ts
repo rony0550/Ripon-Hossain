@@ -53,7 +53,21 @@ export interface CatalogProduct {
   stock?: string;
   sku?: string;
   imageUrl?: string;
+  fields?: Record<string, string>;
+  sourceId?: string;
+  sourceName?: string;
   updatedAt?: string;
+}
+
+export interface CatalogSourceEntry {
+  id: string;
+  name: string;
+  kind: 'file' | 'sheet';
+  url?: string;
+  autoSync?: boolean;
+  columns: string[];
+  rowCount: number;
+  lastSyncedAt: string;
 }
 
 export interface CatalogSourceConfig {
@@ -61,6 +75,7 @@ export interface CatalogSourceConfig {
   autoSync: boolean;
   lastSyncedAt?: string;
   productCount?: number;
+  sources?: CatalogSourceEntry[];
 }
 
 export interface AutomationRule {
@@ -120,6 +135,11 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'human';
   text: string;
   timestamp: string;
+  sentAt?: string;
+  metaMessageId?: string;
+  messageType?: string;
+  deliveryStatus?: 'sent' | 'delivered' | 'read' | 'failed';
+  senderName?: string;
   latencyMs?: number;
   model?: string;
   error?: boolean;
@@ -130,10 +150,16 @@ export interface ConversationThread {
   id: string;
   customerName: string;
   phoneNumber: string;
+  waId?: string;
+  source?: 'meta_whatsapp' | 'manual';
+  businessPhoneDisplay?: string;
+  phoneNumberId?: string;
   aiEnabled: boolean;
   unreadCount: number;
   status: 'open' | 'resolved';
   lastMessageAt: string;
+  lastMessageIso?: string;
+  lastCustomerMessageIso?: string;
   messages: ChatMessage[];
 }
 

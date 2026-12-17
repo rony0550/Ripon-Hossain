@@ -1,11 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { verifyWorkspaceRequest } from '@/lib/auth-server';
+import { appendOutgoingServerMessage } from '@/lib/inbox-server';
 import { resolveWhatsAppCredentials } from '@/lib/whatsapp-credentials';
+import type { ChatMessage } from '@/lib/types';
 
 export async function POST(req: NextRequest) {
+  const verified = await verifyWorkspaceRequest(req);
+  if (!verified) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
   try {
     const body = (await req.json()) as {
       to?: string;
       text?: string;
+      threadId?: string;
     };
 
     const recipient =
@@ -63,7 +72,51 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    return NextResponse.json({ status: 'sent', to: recipient });
+    let metaMessageId: string | undefined;
+    try {
+      const graphJson = (await graphRes.json()) as {
+        messages?: Array<{ id?: string }>;
+      };
+      metaMessageId = graphJson.messages?.[0]?.id;
+    } catch {
+      // Optional JSON parse
+    }
+
+    const sentAt = new Date().toISOString();
+    const threadId =
+      typeof body.threadId === 'string' && body.threadId.trim()
+        ? body.threadId.trim()
+        : recipient;
+    const msg: ChatMessage = {
+      id: metaMessageId ? metaMessageId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) : `human-${Date.now()}`,
+      role: 'human',
+      text,
+      timestamp: new Date(sentAt).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+      sentAt,
+      metaMessageId,
+      messageType: 'text',
+      deliveryStatus: 'sent',
+      senderName: verified.email || 'Operator',
+    };
+
+    appendOutgoingServerMessage({
+      threadId,
+      waId: recipient,
+      phoneNumber: `+${recipient}`,
+      phoneNumberId: creds.phoneNumberId,
+      message: msg,
+      setAiDisabled: true,
+    });
+
+    return NextResponse.json({
+      status: 'sent',
+      to: recipient,
+      metaMessageId,
+      sentAt,
+    });
   } catch (err) {
     return NextResponse.json(
       {

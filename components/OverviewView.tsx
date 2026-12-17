@@ -30,6 +30,7 @@ interface OverviewViewProps {
   conversations: ConversationThread[];
   readiness: ServerReadiness | null;
   catalogCount?: number;
+  catalogSourcesCount?: number;
   ordersCount?: number;
   pendingOrdersCount?: number;
   storesCount?: number;
@@ -41,11 +42,24 @@ interface OverviewViewProps {
 
 type ThreadFilter = 'all' | 'open' | 'human' | 'resolved';
 
+function formatOverviewTimestamp(iso?: string, fallback?: string): string {
+  if (!iso) return fallback || '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return fallback || '';
+  return date.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export default function OverviewView({
   config,
   conversations,
   readiness,
   catalogCount = 0,
+  catalogSourcesCount = 0,
   ordersCount = 0,
   pendingOrdersCount = 0,
   storesCount = 1,
@@ -61,6 +75,8 @@ export default function OverviewView({
   const automation = mergeAutomationConfig(config.automation);
   const activeRulesCount = automation.keywordRules.filter((r) => r.enabled).length;
   const activeKbCount = config.knowledgeBase.filter((item) => item.enabled).length;
+  const effectiveSheetSourcesCount =
+    catalogSourcesCount > 0 ? catalogSourcesCount : catalogCount > 0 ? 1 : 0;
   const totalGroundedCount = activeKbCount + catalogCount;
 
   const aiThreads = conversations.filter((c) => c.aiEnabled).length;
@@ -122,12 +138,12 @@ export default function OverviewView({
     },
     {
       label: isBn
-        ? 'FAQ, PDF ও এক্সেল প্রোডাক্ট শিট যুক্ত করুন'
-        : 'Add FAQ, PDF & Excel product sheet',
+        ? 'FAQ, PDF ও এক্সেল/গুগল শিট ডাটা যুক্ত করুন'
+        : 'Add FAQ, PDF & Excel/Google Sheet data',
       detail: isBn
-        ? `${activeKbCount}টি নলেজ এন্ট্রি · ${catalogCount}টি ক্যাটালগ প্রোডাক্ট`
-        : `${activeKbCount} FAQ/PDF entries · ${catalogCount} catalog products`,
-      done: totalGroundedCount > 0,
+        ? `${activeKbCount}টি নলেজ এন্ট্রি · ${effectiveSheetSourcesCount}টি ডাটা শিট সোর্স`
+        : `${activeKbCount} FAQ/PDF entries · ${effectiveSheetSourcesCount} sheet sources`,
+      done: totalGroundedCount > 0 || effectiveSheetSourcesCount > 0,
       actionLabel: isBn ? 'নলেজ হাব' : 'Manage hub',
       tab: 'knowledge' as DashboardTab,
     },
@@ -310,15 +326,15 @@ export default function OverviewView({
           className="text-left p-4 sm:p-5 border-r border-slate-200 hover:bg-slate-50/70 transition-colors cursor-pointer"
         >
           <p className="text-xs text-slate-500 truncate">
-            {isBn ? 'নলেজ ও প্রোডাক্ট ডেটা' : 'Knowledge & catalog'}
+            {isBn ? 'নলেজ ও শিট ডেটা' : 'Knowledge & sheets'}
           </p>
           <p className="mt-1.5 sm:mt-2 text-xl sm:text-2xl font-semibold text-slate-900 font-mono tabular-nums">
-            {totalGroundedCount}
+            {activeKbCount + effectiveSheetSourcesCount}
           </p>
           <p className="mt-1 text-[11px] sm:text-xs text-slate-500 tabular-nums truncate">
             {isBn
-              ? `${activeKbCount} FAQ · ${catalogCount} পণ্য`
-              : `${activeKbCount} FAQ · ${catalogCount} products`}
+              ? `${activeKbCount} FAQ · ${effectiveSheetSourcesCount} শিট সোর্স`
+              : `${activeKbCount} FAQ · ${effectiveSheetSourcesCount} sheet sources`}
           </p>
         </button>
 
@@ -563,18 +579,32 @@ export default function OverviewView({
         {filteredConversations.length === 0 ? (
           <div className="px-5 py-10 text-center space-y-3">
             <p className="text-sm text-slate-600">
-              {isBn
+              {conversations.length === 0
+                ? isBn
+                  ? 'এখনো কোনো রিয়েল হোয়াটসঅ্যাপ মেসেজ আসেনি। Meta Business API সংযুক্ত হলে কাস্টমারের নাম ও মেসেজ এখানে দেখা যাবে।'
+                  : 'No live WhatsApp conversations yet. Connect Meta Business API to see incoming customer chats here.'
+                : isBn
                 ? 'এই ফিল্টারে কোনো কথোপকথন পাওয়া যায়নি।'
                 : 'No conversations match this filter.'}
             </p>
             <div className="flex items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => setThreadFilter('all')}
-                className="min-h-[40px] rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                {isBn ? 'সবগুলো দেখুন' : 'Show all threads'}
-              </button>
+              {conversations.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('connect')}
+                  className="min-h-[40px] rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  {isBn ? 'Meta API সেটআপ' : 'Setup Meta API'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setThreadFilter('all')}
+                  className="min-h-[40px] rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  {isBn ? 'সবগুলো দেখুন' : 'Show all threads'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onNavigate('simulator')}
@@ -590,6 +620,14 @@ export default function OverviewView({
             <div className="sm:hidden divide-y divide-slate-100">
               {filteredConversations.map((thread) => {
                 const lastMsg = thread.messages[thread.messages.length - 1];
+                const displayTime = thread.lastMessageIso
+                  ? new Date(thread.lastMessageIso).toLocaleString([], {
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : thread.lastMessageAt;
                 return (
                   <button
                     key={thread.id}
@@ -607,7 +645,7 @@ export default function OverviewView({
                         )}
                       </span>
                       <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
-                        {thread.lastMessageAt}
+                        {displayTime}
                       </span>
                     </div>
                     <p className="text-xs text-slate-600 truncate">
@@ -644,6 +682,14 @@ export default function OverviewView({
                 <tbody className="divide-y divide-slate-100">
                   {filteredConversations.map((thread) => {
                     const lastMsg = thread.messages[thread.messages.length - 1];
+                    const displayTime = thread.lastMessageIso
+                      ? new Date(thread.lastMessageIso).toLocaleString([], {
+                          month: 'short',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                      : thread.lastMessageAt;
                     return (
                       <tr
                         key={thread.id}
@@ -689,7 +735,7 @@ export default function OverviewView({
                           </span>
                         </td>
                         <td className="py-3 px-5 whitespace-nowrap text-right text-xs text-slate-500 font-mono tabular-nums">
-                          {thread.lastMessageAt}
+                          {displayTime}
                         </td>
                       </tr>
                     );

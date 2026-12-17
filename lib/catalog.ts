@@ -172,69 +172,160 @@ function safeImageUrl(raw: string): string | undefined {
   return undefined;
 }
 
-function slugId(raw: string, index: number): string {
+function slugId(raw: string, index: number, prefix = 'cat'): string {
+  const safePrefix = prefix
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 16) || 'cat';
   const base = raw
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
-    .slice(0, 48);
-  return `cat_${base || 'item'}_${index + 1}`;
+    .slice(0, 44);
+  return `${safePrefix}_${base || 'item'}_${index + 1}`;
+}
+
+export function extractColumnHeaders(
+  rows: Array<Record<string, unknown>>
+): string[] {
+  const seen = new Set<string>();
+  const headers: string[] = [];
+  for (const row of rows.slice(0, 50)) {
+    for (const [rawKey, rawVal] of Object.entries(row)) {
+      const key = rawKey.trim();
+      if (!key || key.startsWith('__EMPTY')) continue;
+      if (rawVal === null || rawVal === undefined || String(rawVal).trim() === '') {
+        continue;
+      }
+      if (!seen.has(key)) {
+        seen.add(key);
+        headers.push(key.slice(0, 80));
+      }
+      if (headers.length >= 30) return headers;
+    }
+  }
+  return headers;
+}
+
+export interface NormalizeRowsOptions {
+  sourceId?: string;
+  sourceName?: string;
 }
 
 export function normalizeRowsToProducts(
-  rows: Array<Record<string, unknown>>
+  rows: Array<Record<string, unknown>>,
+  options?: NormalizeRowsOptions
 ): CatalogProduct[] {
   const today = new Date().toISOString().slice(0, 10);
   const products: CatalogProduct[] = [];
+  const sourceId = options?.sourceId?.trim() || undefined;
+  const sourceName = options?.sourceName?.trim() || undefined;
 
   rows.forEach((row, index) => {
-    const name = pickField(row, [
+    const cleanEntries: Array<[string, string]> = [];
+    for (const [rawKey, rawValue] of Object.entries(row)) {
+      if (rawValue === null || rawValue === undefined) continue;
+      const val = String(rawValue).trim();
+      if (!val) continue;
+      const key = rawKey.trim().startsWith('__EMPTY')
+        ? `Column ${cleanEntries.length + 1}`
+        : rawKey.trim().slice(0, 80);
+      if (!key) continue;
+      cleanEntries.push([key, val.slice(0, 400)]);
+      if (cleanEntries.length >= 25) break;
+    }
+
+    if (cleanEntries.length === 0) return;
+
+    const matchedName = pickField(row, [
       'name',
       'product name',
       'product',
+      'dish',
+      'food',
+      'menu',
+      'menu item',
+      'meal',
+      'medicine',
+      'medicine name',
+      'drug',
+      'brand name',
+      'generic',
+      'generic name',
+      'doctor',
+      'doctor name',
+      'service',
+      'treatment',
+      'test',
+      'test name',
+      'package',
+      'course',
+      'property',
       'title',
       'item',
+      'subject',
+      'label',
       'নাম',
       'প্রোডাক্ট',
+      'খাবার',
+      'মেনু',
+      'ওষুধ',
+      'ডাক্তার',
+      'সেবা',
     ]);
-    if (!name) return;
+
+    const fallbackFirstVal =
+      cleanEntries.find(([, val]) => !/^https?:\/\//i.test(val))?.[1] ||
+      cleanEntries[0][1];
+    const name = (matchedName || fallbackFirstVal).slice(0, 160);
 
     const price = pickField(row, [
       'price',
+      'mrp',
       'rate',
+      'fee',
+      'consultation fee',
       'cost',
       'amount',
+      'charge',
+      'rent',
+      'fare',
+      'half price',
+      'full price',
       'tk',
       'bdt',
       'usd',
       'দাম',
       'মূল্য',
+      'ফি',
     ]);
-    const description = pickField(row, [
-      'description',
-      'details',
-      'info',
-      'size',
-      'color',
-      'spec',
-      'বিবরণ',
-      'ডিটেইলস',
-    ]);
+
     const category = pickField(row, [
       'category',
-      'type',
+      'cuisine',
+      'specialty',
+      'department',
+      'generic',
       'group',
+      'type',
+      'section',
       'ক্যাটাগরি',
+      'ধরন',
     ]);
+
     const stock = pickField(row, [
       'stock',
       'availability',
       'available',
+      'status',
       'qty',
       'quantity',
       'স্টক',
     ]);
+
     const sku = pickField(row, ['sku', 'code', 'id', 'কোড']);
+
     const rawImage = pickField(row, [
       'imageurl',
       'image_url',
@@ -245,16 +336,30 @@ export function normalizeRowsToProducts(
       'thumbnail',
       'ছবি',
     ]);
+    const imageUrl = safeImageUrl(rawImage);
+
+    const fields: Record<string, string> = {};
+    const detailPairs: string[] = [];
+    for (const [k, v] of cleanEntries) {
+      fields[k] = v;
+      if (imageUrl && v === rawImage.trim()) continue;
+      detailPairs.push(`${k}: ${v}`);
+    }
+
+    const description = detailPairs.join(' | ').slice(0, 1500);
 
     products.push({
-      id: slugId(sku || name, index),
-      name: name.slice(0, 160),
+      id: slugId(sku || name, index, sourceId || 'rec'),
+      name,
       price: price.slice(0, 60),
-      description: description.slice(0, 1000),
+      description,
       category: category ? category.slice(0, 80) : undefined,
       stock: stock ? stock.slice(0, 60) : undefined,
       sku: sku ? sku.slice(0, 60) : undefined,
-      imageUrl: safeImageUrl(rawImage),
+      imageUrl,
+      fields,
+      ...(sourceId ? { sourceId } : {}),
+      ...(sourceName ? { sourceName } : {}),
       updatedAt: today,
     });
   });
@@ -269,8 +374,8 @@ export interface CatalogSearchResult {
 }
 
 /**
- * Search the catalog for matching products based on a customer message (and recent memory).
- * Returns match counts so the AI knows when a requested product is absent from inventory.
+ * Search any uploaded/synced spreadsheet records across ALL dynamic columns & values
+ * based on a customer message (and recent memory).
  */
 export function searchCatalogWithContext(
   query: string,
@@ -284,14 +389,11 @@ export function searchCatalogWithContext(
 
   const stopWords = new Set([
     'hi', 'hello', 'hey', 'do', 'you', 'have', 'any', 'is', 'are', 'the', 'a', 'an',
-    'in', 'on', 'for', 'of', 'to', 'what', 'how', 'much', 'price', 'cost', 'available',
-    'stock', 'order', 'buy', 'want', 'need', 'please', 'tell', 'me', 'show', 'give',
-    'product', 'products', 'item', 'items', 'this', 'that', 'it', 'one', 'details',
-    'color', 'size', 'photo', 'image', 'picture', 'delivery', 'charge',
-    'কি', 'কী', 'আছে', 'দাম', 'কত', 'হ্যালো', 'হাই', 'ভাই', 'আপু', 'নিব', 'অর্ডার',
+    'in', 'on', 'for', 'of', 'to', 'what', 'how', 'much', 'please', 'tell', 'me', 'show', 'give',
+    'this', 'that', 'it', 'one', 'details', 'info', 'about', 'can', 'get',
+    'কি', 'কী', 'আছে', 'কত', 'হ্যালো', 'হাই', 'ভাই', 'আপু', 'নিব', 'অর্ডার',
     'করব', 'চাই', 'দেখান', 'বলুন', 'পাওয়া', 'যায়', 'নাকি', 'একটা', 'একটি', 'এই', 'এটার',
-    'প্রোডাক্ট', 'প্রোডাক্টটা', 'পণ্য', 'কালার', 'সাইজ', 'ছবি', 'ডিটেইলস', 'কোনটা', 'কোন',
-    'কয়টা', 'ডেলিভারি', 'চার্জ',
+    'ডিটেইলস', 'কোনটা', 'কোন', 'কয়টা', 'হবে', 'লাগবে',
   ]);
 
   const extractTokens = (text: string): string[] =>
@@ -313,7 +415,7 @@ export function searchCatalogWithContext(
 
   if (tokens.length === 0) {
     return {
-      items: products.slice(0, Math.min(limit, 15)),
+      items: products.slice(0, Math.min(limit, 18)),
       exactMatchCount: 0,
       totalCatalogCount: products.length,
     };
@@ -324,14 +426,20 @@ export function searchCatalogWithContext(
     const catLower = (product.category ?? '').toLowerCase();
     const descLower = (product.description ?? '').toLowerCase();
     const skuLower = (product.sku ?? '').toLowerCase();
+    const sourceLower = (product.sourceName ?? '').toLowerCase();
+    const fieldValuesLower = product.fields
+      ? Object.values(product.fields).join(' ').toLowerCase()
+      : '';
     let score = 0;
 
     if (q.length >= 3 && nameLower.includes(q)) score += 12;
 
     for (const token of tokens) {
-      if (nameLower.includes(token)) score += 5;
+      if (nameLower.includes(token)) score += 6;
       if (skuLower && skuLower.includes(token)) score += 6;
+      if (fieldValuesLower && fieldValuesLower.includes(token)) score += 4;
       if (catLower.includes(token)) score += 3;
+      if (sourceLower.includes(token)) score += 2;
       if (descLower.includes(token)) score += 2;
     }
 
@@ -352,10 +460,8 @@ export function searchCatalogWithContext(
     };
   }
 
-  // No token matched any product: provide a small catalog summary only for context,
-  // while signaling exactMatchCount = 0 so the AI clearly reports missing items.
   return {
-    items: products.slice(0, Math.min(limit, 12)),
+    items: products.slice(0, Math.min(limit, 15)),
     exactMatchCount: 0,
     totalCatalogCount: products.length,
   };
@@ -370,22 +476,22 @@ export function searchCatalogProducts(
 }
 
 /**
- * Converts matching CatalogProduct rows into KnowledgeItem objects so the
- * existing Gemini prompt builder and [PRODUCT_IDS: ...] image card extractor
- * work seamlessly with both Knowledge Base entries and Excel/Sheet catalog items.
+ * Converts universal spreadsheet rows into KnowledgeItem objects so the AI prompt
+ * builder sees EVERY column and source filename seamlessly.
  */
 export function catalogProductsToKnowledgeItems(
   products: CatalogProduct[]
 ): KnowledgeItem[] {
   return products.map((p) => {
-    const details = [
-      p.category ? `Category: ${p.category}` : '',
-      p.stock ? `Stock: ${p.stock}` : '',
-      p.sku ? `SKU: ${p.sku}` : '',
-      p.description || '',
-    ]
-      .filter(Boolean)
-      .join(' | ');
+    const details =
+      p.description ||
+      [
+        p.category ? `Category: ${p.category}` : '',
+        p.stock ? `Status/Stock: ${p.stock}` : '',
+        p.sku ? `Code: ${p.sku}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
 
     return {
       id: p.id,
@@ -394,6 +500,7 @@ export function catalogProductsToKnowledgeItems(
       content: details || p.name,
       price: p.price || undefined,
       imageUrl: p.imageUrl,
+      sourceFile: p.sourceName,
       enabled: true,
       updatedAt: p.updatedAt || new Date().toISOString().slice(0, 10),
     };

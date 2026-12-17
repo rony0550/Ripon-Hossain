@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { GEMINI_MODEL, getGeminiClient } from '@/lib/gemini';
+import { resolveRouterMeshCredentials } from '@/lib/router-credentials';
 import type { KnowledgeCategory } from '@/lib/types';
 
 const MAX_PDF_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -93,7 +94,8 @@ export async function POST(req: NextRequest) {
     }
 
     const base64Pdf = buffer.toString('base64');
-    const ai = getGeminiClient();
+    const router = await resolveRouterMeshCredentials();
+    const ai = getGeminiClient(router.geminiApiKey || undefined);
 
     const interaction = await ai.interactions.create({
       model: GEMINI_MODEL,

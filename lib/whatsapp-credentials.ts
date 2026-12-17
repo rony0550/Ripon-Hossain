@@ -1,6 +1,7 @@
 import {
   applicationDefault,
   cert,
+  getApp,
   getApps,
   initializeApp,
 } from 'firebase-admin/app';
@@ -20,11 +21,23 @@ export interface ResolvedWhatsAppCredentials {
   source: 'env' | 'vault' | 'none';
 }
 
+interface WhatsAppMemoryCache {
+  accessToken: string | null;
+  phoneNumberId: string | null;
+  verifyToken: string | null;
+  apiVersion: string;
+  updatedAt: string;
+}
+
+declare global {
+  var __waFlowWhatsAppMemory: WhatsAppMemoryCache | undefined;
+  var __waFlowLiveAgentConfig: AgentConfig | undefined;
+}
+
 export function getAdminFirestore() {
-  const apps = getApps();
   const app =
-    apps.length > 0
-      ? apps[0]
+    getApps().length > 0
+      ? getApp()
       : initializeApp({
           credential: process.env.FIREBASE_SERVICE_ACCOUNT_KEY
             ? cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_KEY))
@@ -45,6 +58,69 @@ function isEncryptedField(val: unknown): val is EncryptedField {
   );
 }
 
+export function cacheWhatsAppCredentialsInMemory(params: {
+  accessToken?: string | null;
+  phoneNumberId?: string | null;
+  verifyToken?: string | null;
+  apiVersion?: string | null;
+}) {
+  globalThis.__waFlowWhatsAppMemory = {
+    accessToken: params.accessToken?.trim() || null,
+    phoneNumberId: params.phoneNumberId?.trim() || null,
+    verifyToken: params.verifyToken?.trim() || null,
+    apiVersion: params.apiVersion?.trim() || 'v21.0',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function syncEncryptedWhatsAppVault(data: {
+  encryptedAccessToken?: unknown;
+  encryptedVerifyToken?: unknown;
+  phoneNumberId?: unknown;
+  apiVersion?: unknown;
+}): ResolvedWhatsAppCredentials {
+  let vaultAccessToken: string | null = null;
+  let vaultVerifyToken: string | null = null;
+
+  if (isEncryptedField(data.encryptedAccessToken)) {
+    vaultAccessToken = decryptSecret(data.encryptedAccessToken).trim() || null;
+  }
+  if (isEncryptedField(data.encryptedVerifyToken)) {
+    vaultVerifyToken = decryptSecret(data.encryptedVerifyToken).trim() || null;
+  }
+
+  const phoneNumberId =
+    typeof data.phoneNumberId === 'string' && data.phoneNumberId.trim()
+      ? data.phoneNumberId.trim()
+      : null;
+  const apiVersion =
+    typeof data.apiVersion === 'string' && data.apiVersion.trim()
+      ? data.apiVersion.trim()
+      : 'v21.0';
+
+  if (vaultAccessToken || phoneNumberId || vaultVerifyToken) {
+    cacheWhatsAppCredentialsInMemory({
+      accessToken: vaultAccessToken,
+      phoneNumberId,
+      verifyToken: vaultVerifyToken,
+      apiVersion,
+    });
+  }
+
+  return {
+    accessToken: vaultAccessToken,
+    phoneNumberId,
+    verifyToken: vaultVerifyToken,
+    apiVersion,
+    source:
+      vaultAccessToken || phoneNumberId || vaultVerifyToken ? 'vault' : 'none',
+  };
+}
+
+export function cacheLiveAgentConfigInMemory(config: AgentConfig) {
+  globalThis.__waFlowLiveAgentConfig = config;
+}
+
 export async function resolveWhatsAppCredentials(): Promise<ResolvedWhatsAppCredentials> {
   const envAccessToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim() || null;
   const envPhoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || null;
@@ -61,43 +137,38 @@ export async function resolveWhatsAppCredentials(): Promise<ResolvedWhatsAppCred
     };
   }
 
+  const mem = globalThis.__waFlowWhatsAppMemory;
+  if (mem && (mem.accessToken || mem.phoneNumberId || mem.verifyToken)) {
+    return {
+      accessToken: envAccessToken || mem.accessToken,
+      phoneNumberId: envPhoneNumberId || mem.phoneNumberId,
+      verifyToken: envVerifyToken || mem.verifyToken,
+      apiVersion: mem.apiVersion || envApiVersion,
+      source: 'vault',
+    };
+  }
+
   try {
     const adminDb = getAdminFirestore();
     const snap = await adminDb.collection('secrets').doc('whatsapp').get();
 
     if (snap.exists) {
       const data = snap.data() as Record<string, unknown> | undefined;
-      let vaultAccessToken: string | null = null;
-      let vaultVerifyToken: string | null = null;
+      if (data) {
+        const synced = syncEncryptedWhatsAppVault(data);
+        const accessToken = envAccessToken || synced.accessToken;
+        const phoneNumberId = envPhoneNumberId || synced.phoneNumberId;
+        const verifyToken = envVerifyToken || synced.verifyToken;
 
-      if (data && isEncryptedField(data.encryptedAccessToken)) {
-        vaultAccessToken = decryptSecret(data.encryptedAccessToken).trim();
-      }
-      if (data && isEncryptedField(data.encryptedVerifyToken)) {
-        vaultVerifyToken = decryptSecret(data.encryptedVerifyToken).trim();
-      }
-
-      const vaultPhoneNumberId =
-        typeof data?.phoneNumberId === 'string' && data.phoneNumberId.trim()
-          ? data.phoneNumberId.trim()
-          : null;
-      const vaultApiVersion =
-        typeof data?.apiVersion === 'string' && data.apiVersion.trim()
-          ? data.apiVersion.trim()
-          : envApiVersion;
-
-      const accessToken = envAccessToken || vaultAccessToken;
-      const phoneNumberId = envPhoneNumberId || vaultPhoneNumberId;
-      const verifyToken = envVerifyToken || vaultVerifyToken;
-
-      if (accessToken || phoneNumberId || verifyToken) {
-        return {
-          accessToken,
-          phoneNumberId,
-          verifyToken,
-          apiVersion: vaultApiVersion,
-          source: 'vault',
-        };
+        if (accessToken || phoneNumberId || verifyToken) {
+          return {
+            accessToken,
+            phoneNumberId,
+            verifyToken,
+            apiVersion: synced.apiVersion || envApiVersion,
+            source: 'vault',
+          };
+        }
       }
     }
   } catch (err) {
@@ -117,6 +188,10 @@ export async function resolveWhatsAppCredentials(): Promise<ResolvedWhatsAppCred
 }
 
 export async function loadLiveAgentConfig(): Promise<AgentConfig> {
+  if (globalThis.__waFlowLiveAgentConfig) {
+    return globalThis.__waFlowLiveAgentConfig;
+  }
+
   try {
     const adminDb = getAdminFirestore();
     const [cfgSnap, kbSnap] = await Promise.all([
@@ -158,7 +233,7 @@ export async function loadLiveAgentConfig(): Promise<AgentConfig> {
       };
     }
 
-    return {
+    const loaded: AgentConfig = {
       ...DEFAULT_AGENT_CONFIG,
       brandName: String(cfgData.brandName ?? DEFAULT_AGENT_CONFIG.brandName),
       agentName: String(cfgData.agentName ?? DEFAULT_AGENT_CONFIG.agentName),
@@ -199,6 +274,8 @@ export async function loadLiveAgentConfig(): Promise<AgentConfig> {
         cfgData.automation as AgentConfig['automation']
       ),
     };
+    cacheLiveAgentConfigInMemory(loaded);
+    return loaded;
   } catch (err) {
     console.warn(
       'Unable to load live agent config from Firestore, using defaults:',

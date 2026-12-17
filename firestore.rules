@@ -70,6 +70,93 @@ service cloud.firestore {
       && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
     }
 
+    function isValidCatalogSource(data) {
+      return data.keys().hasAll(['sheetUrl', 'autoSync'])
+        && data.keys().hasOnly([
+          'sheetUrl',
+          'autoSync',
+          'lastSyncedAt',
+          'productCount',
+          'sources'
+        ])
+        && data.sheetUrl is string && data.sheetUrl.size() <= 1000
+        && data.autoSync is bool
+        && (!('lastSyncedAt' in data) || (data.lastSyncedAt is string && data.lastSyncedAt.size() <= 64))
+        && (!('productCount' in data) || (data.productCount is int || data.productCount is float))
+        && (!('sources' in data) || (data.sources is list && data.sources.size() <= 25));
+    }
+
+    function isValidCatalogRecord(data) {
+      return data.keys().hasAll(['name', 'price', 'description'])
+        && data.keys().hasOnly([
+          'id',
+          'name',
+          'price',
+          'description',
+          'category',
+          'stock',
+          'sku',
+          'imageUrl',
+          'fields',
+          'sourceId',
+          'sourceName',
+          'updatedAt'
+        ])
+        && (!('id' in data) || (data.id is string && data.id.size() <= 128))
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 200
+        && data.price is string && data.price.size() <= 80
+        && data.description is string && data.description.size() <= 2000
+        && (!('category' in data) || (data.category is string && data.category.size() <= 120))
+        && (!('stock' in data) || (data.stock is string && data.stock.size() <= 80))
+        && (!('sku' in data) || (data.sku is string && data.sku.size() <= 80))
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 500))
+        && (!('fields' in data) || (data.fields is map && data.fields.size() <= 35))
+        && (!('sourceId' in data) || (data.sourceId is string && data.sourceId.size() <= 128))
+        && (!('sourceName' in data) || (data.sourceName is string && data.sourceName.size() <= 200))
+        && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll([
+        'customerName',
+        'phoneNumber',
+        'aiEnabled',
+        'unreadCount',
+        'status',
+        'lastMessageAt',
+        'messages'
+      ])
+      && data.keys().hasOnly([
+        'customerName',
+        'phoneNumber',
+        'waId',
+        'source',
+        'businessPhoneDisplay',
+        'phoneNumberId',
+        'aiEnabled',
+        'unreadCount',
+        'status',
+        'lastMessageAt',
+        'lastMessageIso',
+        'lastCustomerMessageIso',
+        'messages',
+        'updatedAt'
+      ])
+      && data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 160
+      && data.phoneNumber is string && data.phoneNumber.size() > 0 && data.phoneNumber.size() <= 40
+      && (!('waId' in data) || (data.waId is string && data.waId.size() <= 40))
+      && (!('source' in data) || (data.source in ['meta_whatsapp', 'manual']))
+      && (!('businessPhoneDisplay' in data) || (data.businessPhoneDisplay is string && data.businessPhoneDisplay.size() <= 40))
+      && (!('phoneNumberId' in data) || (data.phoneNumberId is string && data.phoneNumberId.size() <= 64))
+      && data.aiEnabled is bool
+      && (data.unreadCount is int || data.unreadCount is float) && data.unreadCount >= 0 && data.unreadCount <= 1000
+      && data.status in ['open', 'resolved']
+      && data.lastMessageAt is string && data.lastMessageAt.size() <= 64
+      && (!('lastMessageIso' in data) || (data.lastMessageIso is string && data.lastMessageIso.size() <= 64))
+      && (!('lastCustomerMessageIso' in data) || (data.lastCustomerMessageIso is string && data.lastCustomerMessageIso.size() <= 64))
+      && data.messages is list && data.messages.size() <= 100;
+    }
+
     match /secrets/{document=**} {
       allow read, write: if isSignedIn();
     }
@@ -82,16 +169,22 @@ service cloud.firestore {
       allow read, write: if isSignedIn();
     }
 
-    match /catalogSources/{document=**} {
-      allow read, write: if isSignedIn();
+    match /catalogSources/{sourceId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidId(sourceId) && isValidCatalogSource(incoming());
+      allow delete: if isSignedIn() && isValidId(sourceId);
     }
 
-    match /catalogProducts/{document=**} {
-      allow read, write: if isSignedIn();
+    match /catalogProducts/{recordId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidId(recordId) && isValidCatalogRecord(incoming());
+      allow delete: if isSignedIn() && isValidId(recordId);
     }
 
-    match /conversations/{document=**} {
-      allow read, write: if isSignedIn();
+    match /conversations/{threadId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidId(threadId) && isValidConversation(incoming());
+      allow delete: if isSignedIn() && isValidId(threadId);
     }
 
     match /orders/{orderId} {

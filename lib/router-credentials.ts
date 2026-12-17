@@ -6,34 +6,57 @@ import {
   type EncryptedField,
 } from '@/lib/crypto-vault';
 import {
+  DEFAULT_AI_PROVIDER,
+  DEFAULT_GEMINI_MODEL,
   DEFAULT_ROUTER_MESH_ENDPOINT,
   DEFAULT_ROUTER_MESH_MODEL,
+  type AiProvider,
   type RouterMeshPublicStatus,
 } from '@/lib/ai-router-shared';
 import { getAdminFirestore } from '@/lib/whatsapp-credentials';
 
 interface StoredRouterRecord {
+  activeProvider: AiProvider;
   enabled: boolean;
   endpointUrl: string;
   model: string;
   encryptedApiKey: EncryptedField | null;
   apiKeyMasked: string | null;
+  geminiModel: string;
+  encryptedGeminiApiKey: EncryptedField | null;
+  geminiApiKeyMasked: string | null;
   updatedAt: string;
 }
 
 export interface ResolvedRouterCredentials {
+  activeProvider: AiProvider;
   enabled: boolean;
   endpointUrl: string;
   model: string;
   apiKey: string | null;
   apiKeyMasked: string | null;
+  geminiModel: string;
+  geminiApiKey: string | null;
+  geminiApiKeyMasked: string | null;
+  geminiEnvConfigured: boolean;
   source: 'env' | 'vault' | 'memory' | 'none';
   updatedAt?: string;
 }
 
 const globalForRouter = globalThis as unknown as {
   __waFlowRouterVault?: StoredRouterRecord | null;
+  __waFlowMemoryKeys?: {
+    routerMeshApiKey?: string | null;
+    geminiApiKey?: string | null;
+  };
 };
+
+function getMemoryKeys() {
+  if (!globalForRouter.__waFlowMemoryKeys) {
+    globalForRouter.__waFlowMemoryKeys = {};
+  }
+  return globalForRouter.__waFlowMemoryKeys;
+}
 
 function isEncryptedField(val: unknown): val is EncryptedField {
   if (!val || typeof val !== 'object') return false;
@@ -43,6 +66,24 @@ function isEncryptedField(val: unknown): val is EncryptedField {
     typeof obj.iv === 'string' &&
     typeof obj.authTag === 'string'
   );
+}
+
+function tryEncryptSecret(plaintext: string): EncryptedField | null {
+  try {
+    return encryptSecret(plaintext);
+  } catch {
+    return null;
+  }
+}
+
+function tryDecryptSecret(field: unknown): string | null {
+  if (!isEncryptedField(field)) return null;
+  try {
+    const val = decryptSecret(field).trim();
+    return val || null;
+  } catch {
+    return null;
+  }
 }
 
 function isBlockedHostname(hostname: string): boolean {
@@ -69,7 +110,7 @@ function isBlockedHostname(hostname: string): boolean {
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a === 100 && b >= 64 && b <= 127) return true;
   } else if (ipVersion === 6) {
     if (
       host === '::1' ||
@@ -131,49 +172,123 @@ export function normalizeRouterApiKey(rawKey: string): string {
     .trim();
 }
 
+function normalizeProvider(raw: unknown, fallbackEnabled?: unknown): AiProvider {
+  if (raw === 'router-mesh') return 'router-mesh';
+  if (raw === 'gemini') return 'gemini';
+  if (fallbackEnabled === true) return 'router-mesh';
+  return DEFAULT_AI_PROVIDER;
+}
+
 export async function saveRouterMeshConfig(input: {
-  enabled: boolean;
+  activeProvider?: AiProvider;
+  enabled?: boolean;
   endpointUrl: string;
   model: string;
   apiKey?: string;
+  geminiModel?: string;
+  geminiApiKey?: string;
 }): Promise<{
   status: RouterMeshPublicStatus;
   clientRecord: StoredRouterRecord;
 }> {
+  const activeProvider = normalizeProvider(input.activeProvider, input.enabled);
   const endpointUrl = validateRouterEndpointUrl(input.endpointUrl);
   const model = validateRouterModel(input.model);
-  const cleanedKey =
+  const geminiModel = validateRouterModel(
+    typeof input.geminiModel === 'string' && input.geminiModel.trim()
+      ? input.geminiModel
+      : DEFAULT_GEMINI_MODEL
+  );
+
+  const cleanedRouterKey =
     typeof input.apiKey === 'string' ? normalizeRouterApiKey(input.apiKey) : '';
+  const cleanedGeminiKey =
+    typeof input.geminiApiKey === 'string'
+      ? normalizeRouterApiKey(input.geminiApiKey)
+      : '';
 
   const existing = await resolveRouterMeshCredentials();
+  const memKeys = getMemoryKeys();
 
+  // Resolve Router Mesh key
+  let resolvedRouterKey: string | null = null;
   let encryptedApiKey: EncryptedField | null = null;
   let apiKeyMasked: string | null = null;
 
-  if (cleanedKey) {
-    if (cleanedKey.length < 6 || cleanedKey.length > 512) {
-      throw new Error('API key length looks invalid.');
+  if (cleanedRouterKey) {
+    if (cleanedRouterKey.length < 6 || cleanedRouterKey.length > 512) {
+      throw new Error('Router Mesh API key length looks invalid.');
     }
-    encryptedApiKey = encryptSecret(cleanedKey);
-    apiKeyMasked = maskSecret(cleanedKey);
-  } else if (globalForRouter.__waFlowRouterVault?.encryptedApiKey) {
-    encryptedApiKey = globalForRouter.__waFlowRouterVault.encryptedApiKey;
-    apiKeyMasked = globalForRouter.__waFlowRouterVault.apiKeyMasked;
+    resolvedRouterKey = cleanedRouterKey;
+    encryptedApiKey = tryEncryptSecret(cleanedRouterKey);
+    apiKeyMasked = maskSecret(cleanedRouterKey);
+  } else if (memKeys.routerMeshApiKey) {
+    resolvedRouterKey = memKeys.routerMeshApiKey;
+    encryptedApiKey =
+      globalForRouter.__waFlowRouterVault?.encryptedApiKey ??
+      tryEncryptSecret(memKeys.routerMeshApiKey);
+    apiKeyMasked =
+      globalForRouter.__waFlowRouterVault?.apiKeyMasked ??
+      maskSecret(memKeys.routerMeshApiKey);
   } else if (existing.apiKey) {
-    encryptedApiKey = encryptSecret(existing.apiKey);
+    resolvedRouterKey = existing.apiKey;
+    encryptedApiKey =
+      globalForRouter.__waFlowRouterVault?.encryptedApiKey ??
+      tryEncryptSecret(existing.apiKey);
     apiKeyMasked = maskSecret(existing.apiKey);
   }
 
-  if (input.enabled && !encryptedApiKey) {
-    throw new Error('Please paste your Router Mesh API key before enabling it.');
+  // Resolve Gemini key
+  let resolvedGeminiKey: string | null = null;
+  let encryptedGeminiApiKey: EncryptedField | null = null;
+  let geminiApiKeyMasked: string | null = null;
+
+  if (cleanedGeminiKey) {
+    if (cleanedGeminiKey.length < 6 || cleanedGeminiKey.length > 512) {
+      throw new Error('Gemini API key length looks invalid.');
+    }
+    resolvedGeminiKey = cleanedGeminiKey;
+    encryptedGeminiApiKey = tryEncryptSecret(cleanedGeminiKey);
+    geminiApiKeyMasked = maskSecret(cleanedGeminiKey);
+  } else if (memKeys.geminiApiKey) {
+    resolvedGeminiKey = memKeys.geminiApiKey;
+    encryptedGeminiApiKey =
+      globalForRouter.__waFlowRouterVault?.encryptedGeminiApiKey ??
+      tryEncryptSecret(memKeys.geminiApiKey);
+    geminiApiKeyMasked =
+      globalForRouter.__waFlowRouterVault?.geminiApiKeyMasked ??
+      maskSecret(memKeys.geminiApiKey);
+  } else if (existing.geminiApiKey && existing.source !== 'env') {
+    resolvedGeminiKey = existing.geminiApiKey;
+    encryptedGeminiApiKey =
+      globalForRouter.__waFlowRouterVault?.encryptedGeminiApiKey ??
+      tryEncryptSecret(existing.geminiApiKey);
+    geminiApiKeyMasked = maskSecret(existing.geminiApiKey);
   }
 
+  const envGeminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+
+  if (activeProvider === 'router-mesh' && !resolvedRouterKey) {
+    throw new Error('Please paste your Router Mesh API key before applying Router Mesh.');
+  }
+
+  if (activeProvider === 'gemini' && !resolvedGeminiKey && !envGeminiConfigured) {
+    throw new Error('Please paste your Gemini API key before applying Gemini.');
+  }
+
+  memKeys.routerMeshApiKey = resolvedRouterKey;
+  memKeys.geminiApiKey = resolvedGeminiKey;
+
   const record: StoredRouterRecord = {
-    enabled: Boolean(input.enabled),
+    activeProvider,
+    enabled: activeProvider === 'router-mesh',
     endpointUrl,
     model,
     encryptedApiKey,
     apiKeyMasked,
+    geminiModel,
+    encryptedGeminiApiKey,
+    geminiApiKeyMasked,
     updatedAt: new Date().toISOString(),
   };
 
@@ -184,18 +299,23 @@ export async function saveRouterMeshConfig(input: {
     await adminDb.collection('secrets').doc('aiRouter').set(record);
   } catch (err) {
     console.warn(
-      'Router Mesh config cached in memory; Firestore Admin save skipped:',
+      'AI provider config cached in memory; Firestore Admin save skipped:',
       err instanceof Error ? err.message : err
     );
   }
 
   return {
     status: {
+      activeProvider: record.activeProvider,
       enabled: record.enabled,
       endpointUrl: record.endpointUrl,
       model: record.model,
-      hasApiKey: Boolean(record.encryptedApiKey),
+      hasApiKey: Boolean(resolvedRouterKey),
       apiKeyMasked: record.apiKeyMasked,
+      geminiModel: record.geminiModel,
+      hasGeminiApiKey: Boolean(resolvedGeminiKey),
+      geminiApiKeyMasked: record.geminiApiKeyMasked,
+      geminiEnvConfigured: envGeminiConfigured,
       source: 'memory',
       updatedAt: record.updatedAt,
     },
@@ -204,11 +324,15 @@ export async function saveRouterMeshConfig(input: {
 }
 
 export async function syncEncryptedRouterMeshConfig(input: {
+  activeProvider?: unknown;
   enabled?: unknown;
   endpointUrl?: unknown;
   model?: unknown;
   encryptedApiKey?: unknown;
   apiKeyMasked?: unknown;
+  geminiModel?: unknown;
+  encryptedGeminiApiKey?: unknown;
+  geminiApiKeyMasked?: unknown;
   updatedAt?: unknown;
 }): Promise<RouterMeshPublicStatus> {
   const endpointUrl = validateRouterEndpointUrl(
@@ -221,27 +345,58 @@ export async function syncEncryptedRouterMeshConfig(input: {
       ? input.model
       : DEFAULT_ROUTER_MESH_MODEL
   );
+  const geminiModel = validateRouterModel(
+    typeof input.geminiModel === 'string' && input.geminiModel.trim()
+      ? input.geminiModel
+      : DEFAULT_GEMINI_MODEL
+  );
+
+  const memKeys = getMemoryKeys();
 
   let encryptedApiKey: EncryptedField | null = null;
   let apiKeyMasked: string | null = null;
-
-  if (isEncryptedField(input.encryptedApiKey)) {
-    const decrypted = decryptSecret(input.encryptedApiKey).trim();
-    if (decrypted.length >= 6) {
-      encryptedApiKey = input.encryptedApiKey;
-      apiKeyMasked =
-        typeof input.apiKeyMasked === 'string' && input.apiKeyMasked
-          ? input.apiKeyMasked
-          : maskSecret(decrypted);
-    }
+  const decryptedRouter = tryDecryptSecret(input.encryptedApiKey);
+  if (decryptedRouter && decryptedRouter.length >= 6 && isEncryptedField(input.encryptedApiKey)) {
+    encryptedApiKey = input.encryptedApiKey;
+    apiKeyMasked =
+      typeof input.apiKeyMasked === 'string' && input.apiKeyMasked
+        ? input.apiKeyMasked
+        : maskSecret(decryptedRouter);
+    memKeys.routerMeshApiKey = decryptedRouter;
   }
 
+  let encryptedGeminiApiKey: EncryptedField | null = null;
+  let geminiApiKeyMasked: string | null = null;
+  const decryptedGemini = tryDecryptSecret(input.encryptedGeminiApiKey);
+  if (
+    decryptedGemini &&
+    decryptedGemini.length >= 6 &&
+    isEncryptedField(input.encryptedGeminiApiKey)
+  ) {
+    encryptedGeminiApiKey = input.encryptedGeminiApiKey;
+    geminiApiKeyMasked =
+      typeof input.geminiApiKeyMasked === 'string' && input.geminiApiKeyMasked
+        ? input.geminiApiKeyMasked
+        : maskSecret(decryptedGemini);
+    memKeys.geminiApiKey = decryptedGemini;
+  }
+
+  const desiredProvider = normalizeProvider(input.activeProvider, input.enabled);
+  const activeProvider: AiProvider =
+    desiredProvider === 'router-mesh' && !encryptedApiKey
+      ? 'gemini'
+      : desiredProvider;
+
   const record: StoredRouterRecord = {
-    enabled: Boolean(input.enabled) && Boolean(encryptedApiKey),
+    activeProvider,
+    enabled: activeProvider === 'router-mesh' && Boolean(encryptedApiKey),
     endpointUrl,
     model,
     encryptedApiKey,
     apiKeyMasked,
+    geminiModel,
+    encryptedGeminiApiKey,
+    geminiApiKeyMasked,
     updatedAt:
       typeof input.updatedAt === 'string'
         ? input.updatedAt
@@ -251,55 +406,109 @@ export async function syncEncryptedRouterMeshConfig(input: {
   globalForRouter.__waFlowRouterVault = record;
 
   return {
+    activeProvider: record.activeProvider,
     enabled: record.enabled,
     endpointUrl: record.endpointUrl,
     model: record.model,
     hasApiKey: Boolean(record.encryptedApiKey),
     apiKeyMasked: record.apiKeyMasked,
+    geminiModel: record.geminiModel,
+    hasGeminiApiKey: Boolean(record.encryptedGeminiApiKey),
+    geminiApiKeyMasked: record.geminiApiKeyMasked,
+    geminiEnvConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     source: 'memory',
     updatedAt: record.updatedAt,
   };
 }
 
-export async function clearRouterMeshConfig(): Promise<RouterMeshPublicStatus> {
-  globalForRouter.__waFlowRouterVault = null;
+export async function clearRouterMeshConfig(
+  target: 'router-mesh' | 'gemini' | 'all' = 'all'
+): Promise<RouterMeshPublicStatus> {
+  const existing = globalForRouter.__waFlowRouterVault;
+  const memKeys = getMemoryKeys();
+
+  if (target === 'all' || !existing) {
+    globalForRouter.__waFlowRouterVault = null;
+    memKeys.routerMeshApiKey = null;
+    memKeys.geminiApiKey = null;
+
+    try {
+      const adminDb = getAdminFirestore();
+      await adminDb.collection('secrets').doc('aiRouter').delete();
+    } catch {
+      // Ignore when Admin Firestore is unavailable
+    }
+
+    return {
+      activeProvider: DEFAULT_AI_PROVIDER,
+      enabled: false,
+      endpointUrl: DEFAULT_ROUTER_MESH_ENDPOINT,
+      model: DEFAULT_ROUTER_MESH_MODEL,
+      hasApiKey: false,
+      apiKeyMasked: null,
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      hasGeminiApiKey: false,
+      geminiApiKeyMasked: null,
+      geminiEnvConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      source: 'none',
+    };
+  }
+
+  if (target === 'router-mesh') {
+    memKeys.routerMeshApiKey = null;
+    existing.encryptedApiKey = null;
+    existing.apiKeyMasked = null;
+    if (existing.activeProvider === 'router-mesh') {
+      existing.activeProvider = 'gemini';
+      existing.enabled = false;
+    }
+  } else if (target === 'gemini') {
+    memKeys.geminiApiKey = null;
+    existing.encryptedGeminiApiKey = null;
+    existing.geminiApiKeyMasked = null;
+  }
+
+  existing.updatedAt = new Date().toISOString();
 
   try {
     const adminDb = getAdminFirestore();
-    await adminDb.collection('secrets').doc('aiRouter').delete();
+    await adminDb.collection('secrets').doc('aiRouter').set(existing);
   } catch {
     // Ignore when Admin Firestore is unavailable
   }
 
-  return {
-    enabled: false,
-    endpointUrl: DEFAULT_ROUTER_MESH_ENDPOINT,
-    model: DEFAULT_ROUTER_MESH_MODEL,
-    hasApiKey: false,
-    apiKeyMasked: null,
-    source: 'none',
-  };
+  return getPublicRouterMeshStatus();
 }
 
 export async function resolveRouterMeshCredentials(): Promise<ResolvedRouterCredentials> {
+  const envGeminiKey = process.env.GEMINI_API_KEY?.trim() || null;
+  const envGeminiConfigured = Boolean(envGeminiKey);
+  const memKeys = getMemoryKeys();
+
   // 1. Check in-memory server cache first (most recent UI saves)
   const mem = globalForRouter.__waFlowRouterVault;
   if (mem) {
-    let memKey: string | null = null;
-    if (mem.encryptedApiKey) {
-      try {
-        memKey = decryptSecret(mem.encryptedApiKey).trim();
-      } catch {
-        memKey = null;
-      }
-    }
+    const routerKey =
+      memKeys.routerMeshApiKey || tryDecryptSecret(mem.encryptedApiKey);
+    const geminiVaultKey =
+      memKeys.geminiApiKey || tryDecryptSecret(mem.encryptedGeminiApiKey);
+    const activeProvider = normalizeProvider(mem.activeProvider, mem.enabled);
+
     return {
-      enabled: mem.enabled && Boolean(memKey),
+      activeProvider:
+        activeProvider === 'router-mesh' && !routerKey ? 'gemini' : activeProvider,
+      enabled: activeProvider === 'router-mesh' && Boolean(routerKey),
       endpointUrl: mem.endpointUrl || DEFAULT_ROUTER_MESH_ENDPOINT,
       model: mem.model || DEFAULT_ROUTER_MESH_MODEL,
-      apiKey: memKey,
-      apiKeyMasked: mem.apiKeyMasked || (memKey ? maskSecret(memKey) : null),
-      source: memKey ? 'memory' : 'none',
+      apiKey: routerKey,
+      apiKeyMasked: mem.apiKeyMasked || (routerKey ? maskSecret(routerKey) : null),
+      geminiModel: mem.geminiModel || DEFAULT_GEMINI_MODEL,
+      geminiApiKey: geminiVaultKey || envGeminiKey,
+      geminiApiKeyMasked:
+        mem.geminiApiKeyMasked ||
+        (geminiVaultKey ? maskSecret(geminiVaultKey) : null),
+      geminiEnvConfigured: envGeminiConfigured,
+      source: routerKey || geminiVaultKey ? 'memory' : envGeminiKey ? 'env' : 'none',
       updatedAt: mem.updatedAt,
     };
   }
@@ -310,10 +519,9 @@ export async function resolveRouterMeshCredentials(): Promise<ResolvedRouterCred
     const snap = await adminDb.collection('secrets').doc('aiRouter').get();
     if (snap.exists) {
       const data = snap.data() as Record<string, unknown> | undefined;
-      let vaultKey: string | null = null;
-      if (data && isEncryptedField(data.encryptedApiKey)) {
-        vaultKey = decryptSecret(data.encryptedApiKey).trim();
-      }
+      const vaultRouterKey = tryDecryptSecret(data?.encryptedApiKey);
+      const vaultGeminiKey = tryDecryptSecret(data?.encryptedGeminiApiKey);
+
       const endpointUrl =
         typeof data?.endpointUrl === 'string' && data.endpointUrl.trim()
           ? data.endpointUrl.trim()
@@ -322,18 +530,37 @@ export async function resolveRouterMeshCredentials(): Promise<ResolvedRouterCred
         typeof data?.model === 'string' && data.model.trim()
           ? data.model.trim()
           : DEFAULT_ROUTER_MESH_MODEL;
-      const enabled = Boolean(data?.enabled) && Boolean(vaultKey);
-      const masked = vaultKey ? maskSecret(vaultKey) : null;
+      const geminiModel =
+        typeof data?.geminiModel === 'string' && data.geminiModel.trim()
+          ? data.geminiModel.trim()
+          : DEFAULT_GEMINI_MODEL;
+
+      const desiredProvider = normalizeProvider(data?.activeProvider, data?.enabled);
+      const activeProvider: AiProvider =
+        desiredProvider === 'router-mesh' && !vaultRouterKey
+          ? 'gemini'
+          : desiredProvider;
+
+      const maskedRouter = vaultRouterKey ? maskSecret(vaultRouterKey) : null;
+      const maskedGemini = vaultGeminiKey ? maskSecret(vaultGeminiKey) : null;
 
       if (data) {
+        memKeys.routerMeshApiKey = vaultRouterKey;
+        memKeys.geminiApiKey = vaultGeminiKey;
         globalForRouter.__waFlowRouterVault = {
-          enabled,
+          activeProvider,
+          enabled: activeProvider === 'router-mesh' && Boolean(vaultRouterKey),
           endpointUrl,
           model,
           encryptedApiKey: isEncryptedField(data.encryptedApiKey)
             ? data.encryptedApiKey
             : null,
-          apiKeyMasked: masked,
+          apiKeyMasked: maskedRouter,
+          geminiModel,
+          encryptedGeminiApiKey: isEncryptedField(data.encryptedGeminiApiKey)
+            ? data.encryptedGeminiApiKey
+            : null,
+          geminiApiKeyMasked: maskedGemini,
           updatedAt:
             typeof data.updatedAt === 'string'
               ? data.updatedAt
@@ -341,14 +568,19 @@ export async function resolveRouterMeshCredentials(): Promise<ResolvedRouterCred
         };
       }
 
-      if (vaultKey || data) {
+      if (vaultRouterKey || vaultGeminiKey || data) {
         return {
-          enabled,
+          activeProvider,
+          enabled: activeProvider === 'router-mesh' && Boolean(vaultRouterKey),
           endpointUrl,
           model,
-          apiKey: vaultKey,
-          apiKeyMasked: masked,
-          source: vaultKey ? 'vault' : 'none',
+          apiKey: vaultRouterKey,
+          apiKeyMasked: maskedRouter,
+          geminiModel,
+          geminiApiKey: vaultGeminiKey || envGeminiKey,
+          geminiApiKeyMasked: maskedGemini,
+          geminiEnvConfigured: envGeminiConfigured,
+          source: vaultRouterKey || vaultGeminiKey ? 'vault' : envGeminiKey ? 'env' : 'none',
           updatedAt:
             typeof data?.updatedAt === 'string' ? data.updatedAt : undefined,
         };
@@ -369,33 +601,52 @@ export async function resolveRouterMeshCredentials(): Promise<ResolvedRouterCred
 
   if (envKey) {
     return {
+      activeProvider: envEnabled ? 'router-mesh' : 'gemini',
       enabled: envEnabled,
       endpointUrl: envEndpoint,
       model: envModel,
       apiKey: envKey,
       apiKeyMasked: maskSecret(envKey),
+      geminiModel: DEFAULT_GEMINI_MODEL,
+      geminiApiKey: envGeminiKey,
+      geminiApiKeyMasked: null,
+      geminiEnvConfigured: envGeminiConfigured,
       source: 'env',
     };
   }
 
   return {
+    activeProvider: DEFAULT_AI_PROVIDER,
     enabled: false,
     endpointUrl: DEFAULT_ROUTER_MESH_ENDPOINT,
     model: DEFAULT_ROUTER_MESH_MODEL,
     apiKey: null,
     apiKeyMasked: null,
-    source: 'none',
+    geminiModel: DEFAULT_GEMINI_MODEL,
+    geminiApiKey: envGeminiKey,
+    geminiApiKeyMasked: null,
+    geminiEnvConfigured: envGeminiConfigured,
+    source: envGeminiKey ? 'env' : 'none',
   };
 }
 
 export async function getPublicRouterMeshStatus(): Promise<RouterMeshPublicStatus> {
   const resolved = await resolveRouterMeshCredentials();
+  const hasSavedGeminiKey = Boolean(
+    globalForRouter.__waFlowRouterVault?.encryptedGeminiApiKey ||
+      getMemoryKeys().geminiApiKey
+  );
   return {
+    activeProvider: resolved.activeProvider,
     enabled: resolved.enabled,
     endpointUrl: resolved.endpointUrl,
     model: resolved.model,
     hasApiKey: Boolean(resolved.apiKey),
     apiKeyMasked: resolved.apiKeyMasked,
+    geminiModel: resolved.geminiModel,
+    hasGeminiApiKey: hasSavedGeminiKey,
+    geminiApiKeyMasked: resolved.geminiApiKeyMasked,
+    geminiEnvConfigured: resolved.geminiEnvConfigured,
     source: resolved.source,
     updatedAt: resolved.updatedAt,
   };

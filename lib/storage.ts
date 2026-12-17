@@ -4,13 +4,14 @@ import {
   StoreProfile,
   WaFlowExportBundle,
 } from './types';
-import { DEFAULT_AGENT_CONFIG, DEFAULT_CONVERSATIONS } from './default-config';
+import { DEFAULT_AGENT_CONFIG } from './default-config';
 import { mergeAutomationConfig } from './automation';
 
 const CONFIG_STORAGE_KEY = 'waflow_agent_config_v1';
 const THREADS_STORAGE_KEY = 'waflow_conversations_v1';
 const STORES_STORAGE_KEY = 'waflow_stores_v1';
 const ACTIVE_STORE_STORAGE_KEY = 'waflow_active_store_id_v1';
+const LEGACY_DEMO_THREAD_IDS = new Set(['conv-1', 'conv-2', 'conv-3', 'conv-4']);
 
 export function buildInitialStores(baseConfig: AgentConfig = DEFAULT_AGENT_CONFIG): StoreProfile[] {
   return [
@@ -114,23 +115,30 @@ export function saveAgentConfig(config: AgentConfig): void {
 }
 
 export function loadConversations(): ConversationThread[] {
-  if (typeof window === 'undefined') return DEFAULT_CONVERSATIONS;
+  if (typeof window === 'undefined') return [];
   try {
     const raw = window.localStorage.getItem(THREADS_STORAGE_KEY);
-    if (!raw) return DEFAULT_CONVERSATIONS;
+    if (!raw) return [];
     const parsed = JSON.parse(raw) as ConversationThread[];
-    return Array.isArray(parsed) && parsed.length > 0
-      ? parsed
-      : DEFAULT_CONVERSATIONS;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (thread) =>
+        thread &&
+        typeof thread.id === 'string' &&
+        !LEGACY_DEMO_THREAD_IDS.has(thread.id)
+    );
   } catch {
-    return DEFAULT_CONVERSATIONS;
+    return [];
   }
 }
 
 export function saveConversations(threads: ConversationThread[]): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(THREADS_STORAGE_KEY, JSON.stringify(threads));
+    const cleaned = threads.filter(
+      (thread) => thread && !LEGACY_DEMO_THREAD_IDS.has(thread.id)
+    );
+    window.localStorage.setItem(THREADS_STORAGE_KEY, JSON.stringify(cleaned));
   } catch {
     // Ignore storage quota errors silently
   }

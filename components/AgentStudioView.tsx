@@ -38,14 +38,14 @@ import type {
 } from '@/lib/types';
 
 interface AgentStudioViewProps {
-  stores: StoreProfile[];
-  activeStoreId: string;
+  stores?: StoreProfile[];
+  activeStoreId?: string;
   config: AgentConfig;
   uiLang: UiLang;
-  onSelectStore: (storeId: string) => void;
-  onAddStore: (newStore: StoreProfile) => void;
-  onDuplicateStore: (storeId: string) => void;
-  onDeleteStore: (storeId: string) => void;
+  onSelectStore?: (storeId: string) => void;
+  onAddStore?: (newStore: StoreProfile) => void;
+  onDuplicateStore?: (storeId: string) => void;
+  onDeleteStore?: (storeId: string) => void;
   onSaveConfig: (
     next: AgentConfig,
     toastMessage?: string,
@@ -301,7 +301,7 @@ export default function AgentStudioView({
 }: AgentStudioViewProps) {
   const isBn = uiLang === 'bn';
   const activeStore =
-    stores.find((s) => s.id === activeStoreId) ?? stores[0] ?? null;
+    stores?.find((s) => s.id === activeStoreId) ?? stores?.[0] ?? null;
 
   const [section, setSection] = useState<StudioSection>('automation');
   const [draft, setDraft] = useState<AgentConfig>(() => ({
@@ -313,7 +313,6 @@ export default function AgentStudioView({
   );
   const [dirty, setDirty] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Rule builder inputs
   const [ruleName, setRuleName] = useState('');
@@ -330,67 +329,8 @@ export default function AgentStudioView({
   // Quick prompts editor
   const [newPrompt, setNewPrompt] = useState('');
 
-  // Add Store modal state (kept outside main <form> to prevent double-submit conflicts)
-  const [addModalOpen, setAddModalOpen] = useState(false);
-  const [newStoreName, setNewStoreName] = useState('');
-  const [newStoreAgent, setNewStoreAgent] = useState('');
-  const [newStoreType, setNewStoreType] = useState<StoreType>('E-Commerce');
-  const [newStoreLang, setNewStoreLang] = useState<ReplyLanguage>('auto');
-  const [modalError, setModalError] = useState<string | null>(null);
-  const [isCreatingStore, setIsCreatingStore] = useState(false);
-  const creatingStoreRef = useRef(false);
-
-  // Sync draft when switching stores or when external store config hydrates/updates
-  const prevStoreIdRef = useRef<string>(activeStoreId);
-  useEffect(() => {
-    const storeChanged = prevStoreIdRef.current !== activeStoreId;
-    if (storeChanged || !dirty) {
-      prevStoreIdRef.current = activeStoreId;
-      const mergedAutomation = mergeAutomationConfig(config.automation);
-      setDraft({
-        ...config,
-        automation: mergedAutomation,
-      });
-      setHandoffKeywordsText(mergedAutomation.handoffKeywords.join(', '));
-      setStoreType(activeStore?.storeType ?? 'E-Commerce');
-      setDirty(false);
-      setValidationError(null);
-      setConfirmDeleteId(null);
-      setRuleError(null);
-    }
-  }, [activeStoreId, activeStore?.storeType, config, dirty]);
-
-  useEffect(() => {
-    if (!addModalOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        closeAddModal();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [addModalOpen]);
-
   const automation = mergeAutomationConfig(draft.automation);
   const activeRulesCount = automation.keywordRules.filter((r) => r.enabled).length;
-
-  function openAddModal() {
-    setNewStoreName('');
-    setNewStoreAgent('');
-    setNewStoreType('E-Commerce');
-    setNewStoreLang('auto');
-    setModalError(null);
-    creatingStoreRef.current = false;
-    setIsCreatingStore(false);
-    setAddModalOpen(true);
-  }
-
-  function closeAddModal() {
-    setAddModalOpen(false);
-    setModalError(null);
-    creatingStoreRef.current = false;
-    setIsCreatingStore(false);
-  }
 
   function updateField<K extends keyof AgentConfig>(key: K, value: AgentConfig[K]) {
     setDraft((prev) => ({ ...prev, [key]: value }));
@@ -591,47 +531,7 @@ export default function AgentStudioView({
     );
   }
 
-  function handleCreateStoreSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (creatingStoreRef.current) return;
 
-    const cleanedName = newStoreName.trim();
-    if (!cleanedName) {
-      setModalError(
-        isBn
-          ? 'অনুগ্রহ করে স্টোর বা ব্র্যান্ডের নাম লিখুন।'
-          : 'Please enter a store or brand name.'
-      );
-      return;
-    }
-
-    const duplicateExists = stores.some(
-      (s) => s.businessName.trim().toLowerCase() === cleanedName.toLowerCase()
-    );
-    if (duplicateExists) {
-      setModalError(
-        isBn
-          ? 'এই নামে ইতিমধ্যে একটি স্টোর আছে। অন্য নাম দিন।'
-          : 'A store with this name already exists. Please use a unique name.'
-      );
-      return;
-    }
-
-    creatingStoreRef.current = true;
-    setIsCreatingStore(true);
-    setModalError(null);
-
-    const created = buildDefaultTemplateForType(
-      cleanedName,
-      newStoreAgent.trim() || 'Assistant',
-      newStoreType,
-      newStoreLang
-    );
-
-    onAddStore(created);
-    setSection('automation');
-    closeAddModal();
-  }
 
   const tabs: Array<{ id: StudioSection; en: string; bn: string }> = [
     {
@@ -676,14 +576,6 @@ export default function AgentStudioView({
               </span>
             )}
             <button
-              type="button"
-              onClick={() => onNavigate('simulator')}
-              className="flex-1 sm:flex-none min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-              {isBn ? 'লাইভ টেস্ট' : 'Test live'}
-            </button>
-            <button
               type="submit"
               className="flex-1 sm:flex-none min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-700 transition-colors cursor-pointer whitespace-nowrap"
             >
@@ -706,140 +598,7 @@ export default function AgentStudioView({
           </div>
         )}
 
-        {/* Multi-Store Switcher */}
-        <section className="space-y-3">
-          <div className="flex items-center justify-between gap-3">
-            <h2
-              className="text-sm font-semibold text-slate-900"
-              style={{ fontFamily: 'var(--font-display)' }}
-            >
-              {isBn
-                ? `আপনার ব্র্যান্ড / স্টোরসমূহ (${stores.length})`
-                : `Your brands & stores (${stores.length})`}
-            </h2>
-            <button
-              type="button"
-              onClick={openAddModal}
-              className="min-h-[40px] inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {isBn ? 'নতুন স্টোর যোগ করুন' : 'Add store'}
-            </button>
-          </div>
 
-          <div className="flex gap-3 overflow-x-auto pb-1 sm:grid sm:grid-cols-2 lg:grid-cols-3 sm:overflow-visible">
-            {stores.map((store) => {
-              const isSelected = store.id === activeStoreId;
-              const isConfirmingDelete = confirmDeleteId === store.id;
-              const storeAutomation = mergeAutomationConfig(store.automation);
-              const enabledRules = storeAutomation.keywordRules.filter(
-                (r) => r.enabled
-              ).length;
-
-              return (
-                <div
-                  key={store.id}
-                  onClick={() => {
-                    if (!isSelected) {
-                      setConfirmDeleteId(null);
-                      onSelectStore(store.id);
-                    }
-                  }}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      if (!isSelected) {
-                        setConfirmDeleteId(null);
-                        onSelectStore(store.id);
-                      }
-                    }
-                  }}
-                  className={`min-w-[245px] sm:min-w-0 rounded-xl border p-4 transition-colors cursor-pointer flex flex-col justify-between gap-3 ${
-                    isSelected
-                      ? 'border-emerald-600 bg-emerald-50/40'
-                      : 'border-slate-200 bg-white hover:border-slate-300'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-slate-900 truncate flex items-center gap-1.5">
-                        <Store
-                          className={`h-3.5 w-3.5 shrink-0 ${
-                            isSelected ? 'text-emerald-700' : 'text-slate-400'
-                          }`}
-                        />
-                        <span className="truncate">{store.businessName}</span>
-                      </p>
-                      <p className="mt-1 text-xs text-slate-500 truncate">
-                        {store.storeType} · {store.agentName}
-                      </p>
-                      <p className="mt-1 text-[11px] text-slate-500 font-mono">
-                        {enabledRules} rules ·{' '}
-                        {store.autoReplyEnabled ? 'Auto ON' : 'Paused'}
-                      </p>
-                    </div>
-                    {isSelected && (
-                      <span className="text-[11px] font-medium text-emerald-700 shrink-0">
-                        {isBn ? 'সক্রিয়' : 'Active'}
-                      </span>
-                    )}
-                  </div>
-
-                  <div
-                    className="flex items-center gap-2 pt-2 border-t border-slate-100"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onDuplicateStore(store.id)}
-                      className="inline-flex items-center gap-1 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
-                    >
-                      <Copy className="h-3 w-3" />
-                      {isBn ? 'কপি' : 'Duplicate'}
-                    </button>
-
-                    {stores.length > 1 && (
-                      <div className="ml-auto flex items-center gap-2">
-                        {isConfirmingDelete ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setConfirmDeleteId(null);
-                                onDeleteStore(store.id);
-                              }}
-                              className="py-1 text-[11px] font-semibold text-red-700 hover:underline cursor-pointer"
-                            >
-                              {isBn ? 'নিশ্চিত মুছুন' : 'Confirm'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="py-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
-                            >
-                              {isBn ? 'না' : 'Cancel'}
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(store.id)}
-                            className="inline-flex items-center gap-1 py-1 text-[11px] font-medium text-slate-500 hover:text-red-700 cursor-pointer"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                            {isBn ? 'মুছুন' : 'Delete'}
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
 
         {/* Compact Automation Status Strip */}
         <section className="rounded-xl border border-slate-200 bg-white px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -1834,158 +1593,7 @@ export default function AgentStudioView({
           </section>
         )}
 
-        {/* Mobile In-Flow Bottom Action Bar (sits cleanly above mobile bottom nav) */}
-        <div className="flex sm:hidden items-center gap-2 pt-2">
-          <button
-            type="button"
-            onClick={() => onNavigate('simulator')}
-            className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-xs font-medium text-slate-700 cursor-pointer"
-          >
-            <MessageSquare className="h-3.5 w-3.5" />
-            {isBn ? 'টেস্ট করুন' : 'Test live'}
-          </button>
-          <button
-            type="submit"
-            className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2.5 text-xs font-medium text-white cursor-pointer"
-          >
-            <Check className="h-3.5 w-3.5" />
-            {dirty
-              ? isBn
-                ? 'সেভ করুন'
-                : 'Save changes'
-              : isBn
-              ? 'সেভড'
-              : 'Saved'}
-          </button>
-        </div>
       </form>
-
-      {/* Add New Store Modal (bottom sheet on mobile, centered dialog on desktop) */}
-      {addModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4 bg-slate-900/45 backdrop-blur-[1px]"
-          onClick={closeAddModal}
-        >
-          <div
-            className="w-full max-w-md rounded-t-2xl sm:rounded-xl border border-slate-200 bg-white shadow-xl max-h-[90dvh] overflow-y-auto waflow-scroll pb-safe"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
-              <h2
-                className="text-base font-semibold text-slate-900"
-                style={{ fontFamily: 'var(--font-display)' }}
-              >
-                {isBn
-                  ? 'নতুন ব্র্যান্ড / স্টোর তৈরি করুন'
-                  : 'Create new brand or store'}
-              </h2>
-              <button
-                type="button"
-                onClick={closeAddModal}
-                aria-label="Close modal"
-                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-md p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCreateStoreSubmit} className="p-5 space-y-4">
-              {modalError && (
-                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                  {modalError}
-                </div>
-              )}
-
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-700">
-                  {isBn ? 'স্টোর / ব্র্যান্ডের নাম *' : 'Store / brand name *'}
-                </span>
-                <input
-                  type="text"
-                  required
-                  autoFocus
-                  value={newStoreName}
-                  onChange={(e) => {
-                    setNewStoreName(e.target.value);
-                    if (modalError) setModalError(null);
-                  }}
-                  placeholder={
-                    isBn ? 'যেমন: আমার ফ্যাশন শপ' : 'e.g., Urban Fashion Shop'
-                  }
-                  className="w-full rounded-lg border border-slate-200 px-3.5 py-2.5 text-base sm:text-sm text-slate-900 focus:outline-none focus:border-emerald-600"
-                />
-              </label>
-
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-700">
-                  {isBn ? 'স্টোরের ধরন' : 'Store type'}
-                </span>
-                <select
-                  value={newStoreType}
-                  onChange={(e) => setNewStoreType(e.target.value as StoreType)}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-base sm:text-sm text-slate-900 focus:outline-none focus:border-emerald-600"
-                >
-                  {STORE_TYPES.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {isBn ? t.bn : t.en}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-700">
-                  {isBn ? 'এআই এজেন্টের নাম' : 'AI agent name'}
-                </span>
-                <input
-                  type="text"
-                  value={newStoreAgent}
-                  onChange={(e) => setNewStoreAgent(e.target.value)}
-                  placeholder={isBn ? 'যেমন: তানিয়া / রাফি' : 'e.g., Maya or Rafi'}
-                  className="w-full rounded-lg border border-slate-200 px-3.5 py-2.5 text-base sm:text-sm text-slate-900 focus:outline-none focus:border-emerald-600"
-                />
-              </label>
-
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-700">
-                  {isBn ? 'রিপ্লাই ভাষা' : 'Default reply language'}
-                </span>
-                <select
-                  value={newStoreLang}
-                  onChange={(e) =>
-                    setNewStoreLang(e.target.value as ReplyLanguage)
-                  }
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-base sm:text-sm text-slate-900 focus:outline-none focus:border-emerald-600"
-                >
-                  {LANGUAGE_OPTIONS.map((lang) => (
-                    <option key={lang.id} value={lang.id}>
-                      {isBn ? lang.bn : lang.en}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={closeAddModal}
-                  className="min-h-[44px] rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  {isBn ? 'বাতিল' : 'Cancel'}
-                </button>
-                <button
-                  type="submit"
-                  disabled={!newStoreName.trim() || isCreatingStore}
-                  className="min-h-[44px] inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  {isBn ? 'স্টোর তৈরি করুন' : 'Create store'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </>
   );
 }

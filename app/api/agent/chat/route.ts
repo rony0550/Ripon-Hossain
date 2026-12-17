@@ -13,8 +13,9 @@ import {
   catalogProductsToKnowledgeItems,
   searchCatalogWithContext,
 } from '@/lib/catalog';
+import { loadLiveCatalogProducts } from '@/lib/catalog-server';
 import { extractOrderFromReply } from '@/lib/orders';
-import type { AgentConfig, CatalogProduct } from '@/lib/types';
+import type { AgentConfig, CatalogProduct, CatalogSourceConfig } from '@/lib/types';
 
 interface IncomingTurn {
   role: 'user' | 'assistant' | 'human';
@@ -29,6 +30,7 @@ export async function POST(req: NextRequest) {
       history?: IncomingTurn[];
       config?: Partial<AgentConfig>;
       catalogProducts?: CatalogProduct[];
+      catalogSource?: Partial<CatalogSourceConfig>;
     };
 
     const userMessage = typeof body.message === 'string' ? body.message.trim() : '';
@@ -56,9 +58,20 @@ export async function POST(req: NextRequest) {
       .map((turn) => turn.text.trim())
       .join(' ');
 
-    const rawCatalog = Array.isArray(body.catalogProducts)
+    const clientCatalog = Array.isArray(body.catalogProducts)
       ? body.catalogProducts
       : [];
+    const rawCatalog = await loadLiveCatalogProducts({
+      sheetUrlOverride:
+        typeof body.catalogSource?.sheetUrl === 'string'
+          ? body.catalogSource.sheetUrl
+          : undefined,
+      autoSyncOverride:
+        typeof body.catalogSource?.autoSync === 'boolean'
+          ? body.catalogSource.autoSync
+          : undefined,
+      clientRecords: clientCatalog,
+    });
     const catalogResult = searchCatalogWithContext(
       userMessage,
       rawCatalog,

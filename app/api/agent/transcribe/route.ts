@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { GEMINI_MODEL, getGeminiClient } from '@/lib/gemini';
+import { resolveRouterMeshCredentials } from '@/lib/router-credentials';
 
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB
 
@@ -33,7 +34,8 @@ export async function POST(req: NextRequest) {
     const arrayBuffer = await file.arrayBuffer();
     const base64Audio = Buffer.from(arrayBuffer).toString('base64');
 
-    const ai = getGeminiClient();
+    const router = await resolveRouterMeshCredentials();
+    const ai = getGeminiClient(router.geminiApiKey || undefined);
     const response = await ai.models.generateContent({
       model: GEMINI_MODEL,
       contents: [

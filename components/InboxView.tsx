@@ -2,14 +2,17 @@
 
 import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   Bot,
   Check,
   CheckCheck,
   CheckCircle2,
+  Clock,
   Copy,
   Inbox,
   MessageSquare,
+  Phone,
   Search,
   Send,
   ShoppingBag,
@@ -27,6 +30,7 @@ interface InboxViewProps {
   onToggleAi: (threadId: string) => void;
   onToggleResolved: (threadId: string) => void;
   onSendHumanReply: (threadId: string, text: string) => void;
+  onNavigateConnect?: () => void;
 }
 
 type InboxFilter = 'all' | 'unread' | 'ai' | 'human' | 'resolved';
@@ -50,6 +54,33 @@ function getInitials(name: string): string {
   return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
 }
 
+function formatThreadTimeLabel(iso?: string, fallback?: string): string {
+  if (!iso) return fallback || '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return fallback || '';
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+function formatFullDateTime(iso?: string, fallback?: string): string {
+  if (!iso) return fallback || '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return fallback || '';
+  return date.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 interface ThreadRowProps {
   thread: ConversationThread;
   isSelected: boolean;
@@ -66,6 +97,10 @@ const ThreadRow = memo(function ThreadRow({
   const lastMsg = thread.messages[thread.messages.length - 1];
   const hasUnread = thread.unreadCount > 0;
   const initials = getInitials(thread.customerName);
+  const displayTime = formatThreadTimeLabel(
+    thread.lastMessageIso || lastMsg?.sentAt,
+    thread.lastMessageAt
+  );
 
   return (
     <button
@@ -97,12 +132,16 @@ const ThreadRow = memo(function ThreadRow({
             {thread.customerName}
           </span>
           <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
-            {thread.lastMessageAt}
+            {displayTime}
           </span>
         </div>
 
+        <p className="text-[11px] font-mono tabular-nums text-slate-500 truncate mt-0.5">
+          {thread.phoneNumber}
+        </p>
+
         <p
-          className={`mt-0.5 text-xs truncate ${
+          className={`mt-1 text-xs truncate ${
             hasUnread ? 'text-slate-800 font-medium' : 'text-slate-500'
           }`}
         >
@@ -159,6 +198,16 @@ const MessageBubble = memo(function MessageBubble({
   isBn,
 }: MessageBubbleProps) {
   const isCustomer = msg.role === 'user';
+  const bubbleTime = formatFullDateTime(msg.sentAt, msg.timestamp);
+  const senderLabel = isCustomer
+    ? msg.senderName || customerName
+    : msg.role === 'human'
+    ? isBn
+      ? 'আপনি (ম্যানুয়াল রিপ্লাই)'
+      : 'You (Human reply)'
+    : isBn
+    ? 'AI এজেন্ট'
+    : 'AI Agent';
 
   return (
     <div
@@ -174,21 +223,18 @@ const MessageBubble = memo(function MessageBubble({
             : 'bg-emerald-700 border-emerald-700 text-white rounded-tr-xs'
         }`}
       >
-        <p
-          className={`text-[11px] font-medium mb-1 ${
+        <div
+          className={`flex items-center justify-between gap-2 text-[11px] font-medium mb-1 ${
             isCustomer ? 'text-slate-500' : 'text-white/80'
           }`}
         >
-          {isCustomer
-            ? customerName
-            : msg.role === 'human'
-            ? isBn
-              ? 'আপনি (ম্যানুয়াল রিপ্লাই)'
-              : 'You (Human reply)'
-            : isBn
-            ? 'AI এজেন্ট'
-            : 'AI Agent'}
-        </p>
+          <span className="truncate">{senderLabel}</span>
+          {msg.messageType && msg.messageType !== 'text' && (
+            <span className="uppercase font-mono text-[10px] opacity-80 shrink-0">
+              {msg.messageType}
+            </span>
+          )}
+        </div>
 
         <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
           {msg.text}
@@ -232,8 +278,20 @@ const MessageBubble = memo(function MessageBubble({
           }`}
         >
           {typeof msg.latencyMs === 'number' && <span>{msg.latencyMs}ms ·</span>}
-          <span>{msg.timestamp}</span>
-          {!isCustomer && <CheckCheck className="h-3.5 w-3.5" />}
+          <span>{bubbleTime}</span>
+          {!isCustomer && (
+            <>
+              {msg.deliveryStatus === 'failed' ? (
+                <AlertCircle className="h-3.5 w-3.5 text-red-300" />
+              ) : msg.deliveryStatus === 'read' ? (
+                <CheckCheck className="h-3.5 w-3.5 text-sky-300" />
+              ) : msg.deliveryStatus === 'delivered' ? (
+                <CheckCheck className="h-3.5 w-3.5" />
+              ) : (
+                <Check className="h-3.5 w-3.5" />
+              )}
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -248,6 +306,7 @@ export default function InboxView({
   onToggleAi,
   onToggleResolved,
   onSendHumanReply,
+  onNavigateConnect,
 }: InboxViewProps) {
   const isBn = uiLang === 'bn';
   const [search, setSearch] = useState('');
@@ -296,6 +355,7 @@ export default function InboxView({
       return (
         thread.customerName.toLowerCase().includes(q) ||
         thread.phoneNumber.toLowerCase().includes(q) ||
+        (thread.waId && thread.waId.toLowerCase().includes(q)) ||
         thread.messages.some((m) => m.text.toLowerCase().includes(q))
       );
     });
@@ -307,7 +367,6 @@ export default function InboxView({
     );
   }, [conversations, selectedThreadId, filtered]);
 
-  // Smoothly scroll to the latest message when switching threads or appending a reply
   const activeMessageCount = activeThread?.messages.length ?? 0;
   useEffect(() => {
     if (!activeThread) return;
@@ -346,21 +405,27 @@ export default function InboxView({
     { id: 'resolved', label: isBn ? 'সমাধান' : 'Resolved', count: counts.resolved },
   ];
 
+  const activeCustomerLastTime = activeThread
+    ? formatFullDateTime(
+        activeThread.lastCustomerMessageIso || activeThread.lastMessageIso,
+        activeThread.lastMessageAt
+      )
+    : '';
+
   return (
     <div className="space-y-3 sm:space-y-4">
-      {/* Header + unboxed summary telemetry */}
       <div className="flex flex-col gap-1.5 sm:gap-2 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1
             className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-900"
             style={{ fontFamily: 'var(--font-display)' }}
           >
-            {isBn ? 'কথোপকথন ইনবক্স' : 'Conversations Inbox'}
+            {isBn ? 'লাইভ হোয়াটসঅ্যাপ ইনবক্স' : 'Live WhatsApp Inbox'}
           </h1>
           <p className="mt-1 text-sm text-slate-600 hidden sm:block">
             {isBn
-              ? 'হোয়াটসঅ্যাপ থ্রেড দেখুন, AI অটো-রিপ্লাই পজ করে নিজে উত্তর দিন।'
-              : 'Review WhatsApp threads, pause AI auto-reply for human takeover, or send direct replies.'}
+              ? 'Meta Business API থেকে আসা কাস্টমারের আসল নাম, নম্বর ও মেসেজের সময় এখানে দেখা যাবে।'
+              : 'Real customer profiles, WhatsApp numbers, and exact message timestamps from Meta Business API.'}
           </p>
         </div>
 
@@ -379,9 +444,7 @@ export default function InboxView({
         </div>
       </div>
 
-      {/* Responsive Split Pane Locked to Viewport Height */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden grid grid-cols-1 lg:grid-cols-12 h-[calc(100dvh-14.5rem)] min-h-[430px] lg:h-[calc(100vh-13.5rem)] lg:min-h-[540px] max-h-[820px]">
-        {/* Left Thread List */}
         <div
           className={`lg:col-span-4 border-slate-200 lg:border-r flex-col min-h-0 ${
             mobileDetailOpen ? 'hidden lg:flex' : 'flex'
@@ -439,13 +502,24 @@ export default function InboxView({
 
           <div className="flex-1 overflow-y-auto overscroll-contain waflow-scroll divide-y divide-slate-100 min-h-0">
             {filtered.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center p-6 text-center space-y-2">
+              <div className="h-full flex flex-col items-center justify-center p-6 text-center space-y-2.5">
                 <Inbox className="h-7 w-7 text-slate-300" />
                 <p className="text-xs font-medium text-slate-700">
-                  {isBn
+                  {conversations.length === 0
+                    ? isBn
+                      ? 'এখনো কোনো আসল হোয়াটসঅ্যাপ মেসেজ আসেনি'
+                      : 'No live WhatsApp messages yet'
+                    : isBn
                     ? 'কোনো কথোপকথন পাওয়া যায়নি'
                     : 'No matching conversations'}
                 </p>
+                {conversations.length === 0 && (
+                  <p className="text-[11px] text-slate-500 max-w-xs leading-relaxed">
+                    {isBn
+                      ? 'Meta WhatsApp Business API সংযুক্ত থাকলে কাস্টমারের নাম, নম্বর ও আসল সময় সহ মেসেজ সরাসরি এখানে জমা হবে।'
+                      : 'Once Meta WhatsApp Business API is connected, real customer profiles, numbers, and timestamps appear here automatically.'}
+                  </p>
+                )}
                 {(search || filter !== 'all') && (
                   <button
                     type="button"
@@ -473,24 +547,46 @@ export default function InboxView({
           </div>
         </div>
 
-        {/* Right Active Conversation */}
         <div
           className={`lg:col-span-8 flex-col min-h-0 bg-slate-50/70 ${
             mobileDetailOpen ? 'flex' : 'hidden lg:flex'
           }`}
         >
           {!activeThread ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2">
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
               <MessageSquare className="h-8 w-8 text-slate-300" />
-              <p className="text-sm font-medium text-slate-700">
-                {isBn
-                  ? 'মেসেজ দেখতে বাম পাশ থেকে একটি চ্যাট সিলেক্ট করুন'
-                  : 'Select a conversation to inspect messages'}
-              </p>
+              <div className="space-y-1 max-w-sm">
+                <p className="text-sm font-medium text-slate-800">
+                  {conversations.length === 0
+                    ? isBn
+                      ? 'ইনবক্স খালি আছে — Meta Business API সংযুক্ত করুন'
+                      : 'Inbox is ready for real WhatsApp messages'
+                    : isBn
+                    ? 'মেসেজ দেখতে বাম পাশ থেকে একটি চ্যাট সিলেক্ট করুন'
+                    : 'Select a conversation to inspect messages'}
+                </p>
+                {conversations.length === 0 && (
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    {isBn
+                      ? 'কানেক্ট ও এক্সপোর্ট পেজ থেকে আপনার WhatsApp Access Token, Phone Number ID এবং Webhook URL সেট করুন।'
+                      : 'Configure your Access Token, Phone Number ID, and Webhook URL in Connect & Export to receive real customer messages.'}
+                  </p>
+                )}
+              </div>
+              {conversations.length === 0 && onNavigateConnect && (
+                <button
+                  type="button"
+                  onClick={onNavigateConnect}
+                  className="min-h-[40px] rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-700 transition-colors cursor-pointer"
+                >
+                  {isBn
+                    ? 'Meta Business API সংযুক্ত করুন'
+                    : 'Connect Meta Business API'}
+                </button>
+              )}
             </div>
           ) : (
             <>
-              {/* Thread Top Bar */}
               <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-5 py-3 border-b border-slate-200 bg-white shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <button
@@ -510,8 +606,11 @@ export default function InboxView({
                     <p className="text-sm font-semibold text-slate-900 truncate">
                       {activeThread.customerName}
                     </p>
-                    <div className="flex items-center gap-1.5 text-xs text-slate-500 font-mono tabular-nums">
-                      <span className="truncate">{activeThread.phoneNumber}</span>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 font-mono tabular-nums">
+                      <span className="inline-flex items-center gap-1 truncate">
+                        <Phone className="h-3 w-3 text-slate-400 shrink-0" />
+                        <span>{activeThread.phoneNumber}</span>
+                      </span>
                       <button
                         type="button"
                         onClick={() => handleCopyPhone(activeThread.phoneNumber)}
@@ -524,6 +623,17 @@ export default function InboxView({
                           <Copy className="h-3 w-3" />
                         )}
                       </button>
+                      {activeThread.businessPhoneDisplay && (
+                        <span className="text-[11px] text-slate-400 truncate">
+                          → {activeThread.businessPhoneDisplay}
+                        </span>
+                      )}
+                      {activeCustomerLastTime && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                          <Clock className="h-3 w-3 shrink-0" />
+                          <span>{activeCustomerLastTime}</span>
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -574,7 +684,6 @@ export default function InboxView({
                 </div>
               </div>
 
-              {/* Message Timeline */}
               <div className="flex-1 overflow-y-auto overscroll-contain waflow-scroll px-4 sm:px-5 py-4 space-y-3 min-h-0">
                 <div className="flex justify-center">
                   <span className="text-[11px] text-slate-500 font-mono tabular-nums">
@@ -601,7 +710,6 @@ export default function InboxView({
                 <div ref={messagesEndRef} />
               </div>
 
-              {/* Quick Canned Replies + Composer */}
               <div className="border-t border-slate-200 bg-white shrink-0">
                 <div className="flex items-center gap-1.5 px-3 pt-2.5 overflow-x-auto waflow-scroll">
                   {quickReplies.map((snippet) => (
@@ -630,8 +738,8 @@ export default function InboxView({
                     onChange={(e) => setReplyDraft(e.target.value)}
                     placeholder={
                       isBn
-                        ? 'ম্যানুয়াল রিপ্লাই লিখুন...'
-                        : 'Write a manual reply...'
+                        ? 'সরাসরি WhatsApp-এ রিপ্লাই লিখুন...'
+                        : 'Send a direct WhatsApp reply...'
                     }
                     className="flex-1 min-w-0 min-h-[44px] rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-emerald-600 transition-colors"
                   />

@@ -49,6 +49,74 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CatalogSourceConfig": {
+      "title": "CatalogSourceConfig",
+      "description": "Connected Excel/CSV files and auto-sync Google Sheet links for the workspace.",
+      "type": "object",
+      "properties": {
+        "sheetUrl": { "type": "string", "maxLength": 1000 },
+        "autoSync": { "type": "boolean" },
+        "lastSyncedAt": { "type": "string", "maxLength": 64 },
+        "productCount": { "type": "number" },
+        "sources": { "type": "array" }
+      },
+      "required": ["sheetUrl", "autoSync"]
+    },
+    "CatalogProduct": {
+      "title": "CatalogProduct",
+      "description": "Schema-free spreadsheet record from any domain (menu, medicines, products, services, etc.).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "price": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "category": { "type": "string", "maxLength": 120 },
+        "stock": { "type": "string", "maxLength": 80 },
+        "sku": { "type": "string", "maxLength": 80 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "fields": { "type": "object" },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "sourceName": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["name", "price", "description"]
+    },
+    "ConversationThread": {
+      "title": "ConversationThread",
+      "description": "Live Meta WhatsApp Business API customer conversation thread with real profile name, phone, and timestamps.",
+      "type": "object",
+      "properties": {
+        "customerName": { "type": "string", "maxLength": 160 },
+        "phoneNumber": { "type": "string", "maxLength": 40 },
+        "waId": { "type": "string", "maxLength": 40 },
+        "source": {
+          "type": "string",
+          "enum": ["meta_whatsapp", "manual"]
+        },
+        "businessPhoneDisplay": { "type": "string", "maxLength": 40 },
+        "phoneNumberId": { "type": "string", "maxLength": 64 },
+        "aiEnabled": { "type": "boolean" },
+        "unreadCount": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["open", "resolved"]
+        },
+        "lastMessageAt": { "type": "string", "maxLength": 64 },
+        "lastMessageIso": { "type": "string", "maxLength": 64 },
+        "lastCustomerMessageIso": { "type": "string", "maxLength": 64 },
+        "messages": { "type": "array" }
+      },
+      "required": [
+        "customerName",
+        "phoneNumber",
+        "aiEnabled",
+        "unreadCount",
+        "status",
+        "lastMessageAt",
+        "messages"
+      ]
     }
   },
   "firestore": {
@@ -65,16 +133,16 @@
       "description": "FAQ and PDF knowledge base entries."
     },
     "/catalogSources/{id}": {
-      "schema": "CatalogSourceConfig",
-      "description": "Google Sheets / CSV catalog sync source configuration."
+      "schema": { "$ref": "#/entities/CatalogSourceConfig" },
+      "description": "Google Sheets / CSV catalog sync source configuration and attached file registry."
     },
     "/catalogProducts/{id}": {
-      "schema": "CatalogProduct",
-      "description": "Product catalog items synced from Excel/CSV or sheets."
+      "schema": { "$ref": "#/entities/CatalogProduct" },
+      "description": "Schema-free spreadsheet records synced from Excel/CSV files or Google Sheets."
     },
-    "/conversations/{id}": {
-      "schema": "ConversationThread",
-      "description": "Live WhatsApp conversation threads and message history."
+    "/conversations/{threadId}": {
+      "schema": { "$ref": "#/entities/ConversationThread" },
+      "description": "Live Meta WhatsApp conversation threads and message history."
     }
   }
 }
